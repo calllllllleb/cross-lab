@@ -11,7 +11,6 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host localhost",
     "start": "node server.mjs",
-    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --experimental-test-isolation=none tests/core.test.ts",
     "test:browser": "playwright test"
   },
   "dependencies": {

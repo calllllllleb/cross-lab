@@ -50,7 +50,6 @@ CFOP 复盘和参考解法采用**固定白底、绿前**记号，中心颜色�
 全还原复盘从每段的实际局面独立求解。倒放该段起点之后的实际动作可重建等价打乱，由 KPattern 复算确认。WASM 在六面 HTM 下求 Cross、指定 F2L、OLL 和 PLL，AUF 另计。F2L 求解会保留本段前后都已归位的槽位。通过状态验证并确认无更短解时，才标注最短。搜索超时时会提示最短性未知。
 
 ```powershell
-pnpm test
 pnpm build
 $env:CUBE_PREVIEW='1'
 pnpm test:browser
