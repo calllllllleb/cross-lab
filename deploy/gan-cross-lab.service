@@ -1,0 +1,26 @@
+# XuShuxi — Tailscale Serve terminates HTTPS and forwards to the local listener.
+[Unit]
+Description=GAN Cross Lab
+After=network.target
+
+[Service]
+Type=simple
+User=gan-cross-lab
+Group=gan-cross-lab
+WorkingDirectory=/opt/gan-cross-lab
+# systemd resolves Node.js 22.12+ in its system-wide executable search path.
+ExecStart=node /opt/gan-cross-lab/server.mjs
+Environment=HOST=127.0.0.1
+Environment=PORT=4173
+# systemd creates and owns this writable directory for the service user.
+StateDirectory=gan-cross-lab
+StateDirectoryMode=0750
+Environment=HISTORY_FILE=/var/lib/gan-cross-lab/history.json
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

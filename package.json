@@ -1,0 +1,35 @@
+{
+  "name": "gan-cross-lab",
+  "version": "1.0.0",
+  "private": true,
+  "author": "XuShuxi",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "engines": { "node": ">=22.12.0" },
+  "scripts": {
+    "dev": "vite --host localhost",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host localhost",
+    "start": "node server.mjs",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --experimental-test-isolation=none tests/core.test.ts",
+    "test:browser": "playwright test"
+  },
+  "dependencies": {
+    "cubing": "0.66.1",
+    "gan-web-bluetooth": "3.0.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "rxjs": "7.8.2",
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.0",
+    "@types/node": "24.10.13",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@types/three": "0.187.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "typescript": "5.9.3",
+    "vite": "8.3.8"
+  }
+}

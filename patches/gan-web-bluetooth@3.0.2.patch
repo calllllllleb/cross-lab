@@ -1,0 +1,116 @@
+diff --git a/src/gan-smart-cube.ts b/src/gan-smart-cube.ts
+--- a/src/gan-smart-cube.ts
++++ b/src/gan-smart-cube.ts
+@@ -75,12 +75,13 @@
+ /**
+  * Initiate new connection with the GAN Smart Cube device
+  * @param customMacAddressProvider Optional custom provider for cube MAC address
++ * @param grantedDevice Previously granted device; skips the chooser when supplied.
+  * @returns Object representing connection API and state
+  */
+-async function connectGanCube(customMacAddressProvider?: MacAddressProvider): Promise<GanCubeConnection> {
++async function connectGanCube(customMacAddressProvider?: MacAddressProvider, grantedDevice?: BluetoothDevice): Promise<GanCubeConnection> {
+ 
+     // Request user for the bluetooth device (popup selection dialog)
+-    var device: BluetoothDeviceWithMAC = await navigator.bluetooth.requestDevice(
++    var device: BluetoothDeviceWithMAC = grantedDevice ?? await navigator.bluetooth.requestDevice(
+         {
+             filters: [
+                 { namePrefix: "GAN" },
+@@ -106,7 +107,16 @@
+ 
+     // Connect to GATT and get device primary services
+     var gatt = await device.gatt!.connect();
+-    var services = await gatt.getPrimaryServices();
++    var services;
++    try {
++        services = await gatt.getPrimaryServices();
++    } catch (error) {
++        // XuShuxi: reuse the device granted by the picker if discovery loses GATT.
++        if (gatt.connected || !(error instanceof DOMException) || error.name !== 'NetworkError') throw error;
++        await new Promise(resolve => setTimeout(resolve, 250));
++        gatt = await device.gatt!.connect();
++        services = await gatt.getPrimaryServices();
++    }
+ 
+     var conn: GanCubeConnection | null = null;
+ 
+diff --git a/dist/types/gan-smart-cube.d.ts b/dist/types/gan-smart-cube.d.ts
+--- a/dist/types/gan-smart-cube.d.ts
++++ b/dist/types/gan-smart-cube.d.ts
+@@ -11,7 +11,8 @@
+  * Initiate new connection with the GAN Smart Cube device
+  * @param customMacAddressProvider Optional custom provider for cube MAC address
++ * @param grantedDevice Previously granted device; skips the chooser when supplied.
+  * @returns Object representing connection API and state
+  */
+-declare function connectGanCube(customMacAddressProvider?: MacAddressProvider): Promise<GanCubeConnection>;
++declare function connectGanCube(customMacAddressProvider?: MacAddressProvider, grantedDevice?: BluetoothDevice): Promise<GanCubeConnection>;
+ export type { MacAddressProvider, GanCubeConnection, GanCubeCommand, GanCubeEvent, GanCubeMove };
+ export { connectGanCube };
+diff --git a/dist/esm/index.mjs b/dist/esm/index.mjs
+--- a/dist/esm/index.mjs
++++ b/dist/esm/index.mjs
+@@ -1261,9 +1261,9 @@
+  * @param customMacAddressProvider Optional custom provider for cube MAC address
+  * @returns Object representing connection API and state
+  */
+-async function connectGanCube(customMacAddressProvider) {
++async function connectGanCube(customMacAddressProvider, grantedDevice) {
+     // Request user for the bluetooth device (popup selection dialog)
+-    var device = await navigator.bluetooth.requestDevice({
++    var device = grantedDevice ?? await navigator.bluetooth.requestDevice({
+         filters: [
+             { namePrefix: "GAN" },
+             { namePrefix: "MG" },
+@@ -1283,7 +1283,16 @@
+     var salt = new Uint8Array(device.mac.split(/[:-\s]+/).map((c) => parseInt(c, 16)).reverse());
+     // Connect to GATT and get device primary services
+     var gatt = await device.gatt.connect();
+-    var services = await gatt.getPrimaryServices();
++    var services;
++    try {
++        services = await gatt.getPrimaryServices();
++    } catch (error) {
++        // XuShuxi: reuse the device granted by the picker if discovery loses GATT.
++        if (gatt.connected || !(error instanceof DOMException) || error.name !== 'NetworkError') throw error;
++        await new Promise(resolve => setTimeout(resolve, 250));
++        gatt = await device.gatt.connect();
++        services = await gatt.getPrimaryServices();
++    }
+     var conn = null;
+     // Resolve type of connected cube device and setup appropriate encryption / protocol driver
+     for (let service of services) {
+diff --git a/dist/cjs/index.cjs b/dist/cjs/index.cjs
+--- a/dist/cjs/index.cjs
++++ b/dist/cjs/index.cjs
+@@ -1263,9 +1263,9 @@
+  * @param customMacAddressProvider Optional custom provider for cube MAC address
+  * @returns Object representing connection API and state
+  */
+-async function connectGanCube(customMacAddressProvider) {
++async function connectGanCube(customMacAddressProvider, grantedDevice) {
+     // Request user for the bluetooth device (popup selection dialog)
+-    var device = await navigator.bluetooth.requestDevice({
++    var device = grantedDevice ?? await navigator.bluetooth.requestDevice({
+         filters: [
+             { namePrefix: "GAN" },
+             { namePrefix: "MG" },
+@@ -1285,7 +1285,16 @@
+     var salt = new Uint8Array(device.mac.split(/[:-\s]+/).map((c) => parseInt(c, 16)).reverse());
+     // Connect to GATT and get device primary services
+     var gatt = await device.gatt.connect();
+-    var services = await gatt.getPrimaryServices();
++    var services;
++    try {
++        services = await gatt.getPrimaryServices();
++    } catch (error) {
++        // XuShuxi: reuse the device granted by the picker if discovery loses GATT.
++        if (gatt.connected || !(error instanceof DOMException) || error.name !== 'NetworkError') throw error;
++        await new Promise(resolve => setTimeout(resolve, 250));
++        gatt = await device.gatt.connect();
++        services = await gatt.getPrimaryServices();
++    }
+     var conn = null;
+     // Resolve type of connected cube device and setup appropriate encryption / protocol driver
+     for (let service of services) {
