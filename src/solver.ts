@@ -3,6 +3,7 @@ import type { KPattern } from 'cubing/kpuzzle';
 import { apply, combineTurns, faces, frames, goal, hasCross, hasOLL, hasPair, invert, isSolved, locate, parseTurns, piecesFor, slots,
   solved, toFacelets, turns, type Piece, type Slot, type Turn } from './cube.ts';
 import { evaluateCrossErgonomics, type CrossErgonomics } from './crossErgonomics.ts';
+import type { PersonalMoveModel } from './moveModel.ts';
 
 export type Route = { moves: Turn[]; key: string; ergonomic?: CrossErgonomics };
 export type SearchGroup = { routes: Route[]; shortest: number | null; depth: number; state: 'done' | 'timeout' | 'error'; detail?: string };
@@ -49,18 +50,23 @@ function trajectory(states: KPattern[], pieces: Piece[]) {
     .filter((item, j, trace) => j === 0 || item !== trace[j - 1]).join('/')).join('|');
 }
 
-function crossGrip(start: KPattern, route: Route, pieces: Piece[]): Route & { ergonomic: CrossErgonomics } {
-  let ergonomic = evaluateCrossErgonomics(route.moves);
+function crossGrip(start: KPattern, route: Route, pieces: Piece[], moveModel?: PersonalMoveModel): Route & { ergonomic: CrossErgonomics } {
+  let ergonomic = evaluateCrossErgonomics(route.moves, true, moveModel);
   if (ergonomic.moves.some((move, i) => move !== route.moves[i])) {
     const states = frames(start, ergonomic.moves);
     // Commuting preserves the finish, but can change the first solved frame or introduce a loop.
     if (!hasCross(states.at(-1)!) || states.slice(0, -1).some(hasCross) || trajectory(states, pieces) === null)
-      ergonomic = evaluateCrossErgonomics(route.moves, false);
+      ergonomic = evaluateCrossErgonomics(route.moves, false, moveModel);
   }
   return { ...route, moves: ergonomic.moves, ergonomic };
 }
 
-export function verifiedRoutes(start: KPattern, raw: string[], slot?: Slot): Route[] {
+function comparePersonalCross(a: ReturnType<typeof crossGrip>, b: ReturnType<typeof crossGrip>) {
+  return a.ergonomic.predictedMs! - b.ergonomic.predictedMs! ||
+    a.moves.length - b.moves.length || a.ergonomic.score - b.ergonomic.score;
+}
+
+export function verifiedRoutes(start: KPattern, raw: string[], slot?: Slot, moveModel?: PersonalMoveModel): Route[] {
   const kept: Route[] = [];
   const words = new Set<string>();
   const trajectories = new Set<string>();
@@ -77,13 +83,14 @@ export function verifiedRoutes(start: KPattern, raw: string[], slot?: Slot): Rou
   kept.sort((a, b) => a.moves.length - b.moves.length);
   if (slot) return kept.slice(0, MAX_ROUTES);
 
-  // Keep the classroom grouped by HTM and recommend the best grip within each length.
+  // Compare the shortest and shortest + 1 together. Group longer routes by HTM.
   const ranked: Route[] = [];
   for (let from = 0; from < kept.length && ranked.length < MAX_ROUTES;) {
+    const throughLength = kept[from].moves.length + (from === 0 && moveModel?.ready ? 1 : 0);
     let to = from + 1;
-    while (to < kept.length && kept[to].moves.length === kept[from].moves.length) to++;
-    const group = kept.slice(from, to).map(route => crossGrip(start, route, pieces));
-    group.sort((a, b) => a.ergonomic.score - b.ergonomic.score);
+    while (to < kept.length && kept[to].moves.length <= throughLength) to++;
+    const group = kept.slice(from, to).map(route => crossGrip(start, route, pieces, moveModel));
+    group.sort(moveModel?.ready ? comparePersonalCross : (a, b) => a.ergonomic.score - b.ergonomic.score);
     ranked.push(...group.slice(0, MAX_ROUTES - ranked.length));
     from = to;
   }
@@ -191,27 +198,34 @@ export class RouteSearch {
     });
   }
 
-  private async run(scramble: Turn[], start: KPattern, slot: Slot | undefined, signal: AbortSignal): Promise<SearchGroup> {
+  private async run(scramble: Turn[], start: KPattern, slot: Slot | undefined, signal: AbortSignal,
+      moveModel?: PersonalMoveModel): Promise<SearchGroup> {
     const depth = slot ? 11 : 10;
     const { raw, state, detail } = await this.request(scramble, {
       solverType: slot ? 'Xcross' : 'Cross', slot: slot ? wasmSlot[slot] : undefined, maxLength: depth,
     }, slot ? 36 : CROSS_SOLUTIONS, signal);
-    const routes = verifiedRoutes(start, raw, slot);
+    const routes = verifiedRoutes(start, raw, slot, moveModel);
     // Only a normally completed depth-first iterative search may claim shortest.
     let shortest: number | null = null;
     if (state === 'done' && raw.length) {
-      try {
-        const candidate = parseTurns(raw[0]);
-        if (goal(apply(candidate, start), slot ? 'XC' : 'Cross', slot ?? 'auto') &&
-            routes[0]?.moves.length === candidate.length) shortest = candidate.length;
-      } catch { /* The worker returned an unrecognized result. */ }
+      if (!slot && moveModel?.ready) {
+        // The fastest personal route can occupy a slot ahead of a proven shortest route.
+        const first = checkedRoutes(start, [raw[0]], hasCross, true).next().value;
+        if (first && trajectory(first.states, piecesFor()) !== null) shortest = first.moves.length;
+      } else {
+        try {
+          const candidate = parseTurns(raw[0]);
+          if (goal(apply(candidate, start), slot ? 'XC' : 'Cross', slot ?? 'auto') &&
+              routes[0]?.moves.length === candidate.length) shortest = candidate.length;
+        } catch { /* The worker returned an unrecognized result. */ }
+      }
     }
     return { routes, state, depth, shortest, detail };
   }
 
-  async search(scramble: Turn[], signal: AbortSignal, update: (partial: CrossReferences) => void) {
+  async search(scramble: Turn[], signal: AbortSignal, update: (partial: CrossReferences) => void, moveModel?: PersonalMoveModel) {
     const start = apply(scramble);
-    const cross = await this.run(scramble, start, undefined, signal);
+    const cross = await this.run(scramble, start, undefined, signal, moveModel);
     const xc: CrossReferences['xc'] = {};
     update({ cross, xc: {} });
     for (const slot of slots) {
@@ -220,11 +234,12 @@ export class RouteSearch {
     }
   }
 
-  async searchStage(label: string, start: KPattern, remaining: Turn[], actual: Turn[], signal: AbortSignal): Promise<StageReference> {
+  async searchStage(label: string, start: KPattern, remaining: Turn[], actual: Turn[], signal: AbortSignal,
+      moveModel?: PersonalMoveModel): Promise<StageReference> {
     signal.throwIfAborted();
     const { reached, request } = stageGoal(label, start, apply(actual, start));
     if (reached(start)) return label === 'Cross'
-      ? { moves: [], shortest: true, shortestLength: 0, ergonomic: evaluateCrossErgonomics([]), state: 'done' }
+      ? { moves: [], shortest: true, shortestLength: 0, ergonomic: evaluateCrossErgonomics([], true, moveModel), state: 'done' }
       : { moves: [], shortest: true, state: 'done' };
     if (!request) {
       const move = uAlignments.find(turn => reached(start.applyMove(turn)));
@@ -255,8 +270,13 @@ export class RouteSearch {
       const first = raw.length ? checkedRoutes(start, [raw[0]], hasCross, true).next().value : undefined;
       const proven = state === 'done' && first && (!best || first.moves.length <= best.length) ? first.moves.length : undefined;
       const shortestLength = best?.length === 1 ? 1 : proven;
-      const candidates = new Map<string, Route>();
       const texts = best ? [...raw, best.join(' ')] : raw;
+      if (moveModel?.ready) {
+        const recommendation = verifiedRoutes(start, texts, undefined, moveModel)[0];
+        return { moves: recommendation?.moves ?? null, shortest: !!recommendation && recommendation.moves.length === shortestLength,
+          shortestLength, ergonomic: recommendation?.ergonomic, state };
+      }
+      const candidates = new Map<string, Route>();
       for (const { moves, key } of checkedRoutes(start, texts, hasCross, true)) {
         if (!candidates.has(key)) candidates.set(key, { moves, key });
       }
@@ -268,7 +288,7 @@ export class RouteSearch {
       for (const route of routes) {
         if (route.moves.length > minimum + 1) continue;
         const ranked = crossGrip(start, route, pieces);
-        // An extra turn needs a clear estimated execution advantage to win.
+        // The hand-tuned score requires a clear advantage for an extra turn.
         const score = ranked.ergonomic.score + (route.moves.length - minimum) * 30;
         if (score < cost || (score === cost && route.moves.length < recommendation!.moves.length)) {
           recommendation = ranked;

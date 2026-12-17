@@ -20,7 +20,7 @@ type AutoWatch = {
   scanUnavailable?: boolean;
   poll?: ReturnType<typeof setInterval>;
   waitingLogged?: boolean;
-  failure?: string;
+  failures: number;
   retryAfter: number;
 };
 export type Signal =
@@ -43,9 +43,13 @@ const verificationTimeoutMs = 4000;
 const reconnectDelayMs = 350;
 const wakePollMs = 4500;
 const wakeRetryMs = 1200;
+const gattSettleMs = 180;
+const serviceRetryMs = 650;
+const maxBackgroundFailures = 3;
 const deviceInfoGapMs = 500;
 const deviceInfoRetryMs = 2500;
 const batteryReplyMs = 1800;
+const scramblePoseFutureToleranceMs = 500;
 const maxBatteryRequests = 4; // Initial request plus up to three retries.
 const maxHardwareRequests = 2;
 const lastDeviceKey = 'cross-lab.gan-device-id';
@@ -61,9 +65,10 @@ function rememberedDeviceId() {
   try { return window.localStorage.getItem(lastDeviceKey); }
   catch { return null; }
 }
-function errorDetail(error: unknown) {
-  const raw = error instanceof Error ? error.message : String(error);
-  return raw.replace(/(?:[a-f0-9]{2}[:-]){5}[a-f0-9]{2}/gi, '[地址已隐藏]');
+function errorDetail(error: unknown, includeName = false) {
+  const raw = error instanceof Error || error instanceof DOMException
+    ? (includeName ? `${error.name}: ${error.message}` : error.message) : String(error);
+  return raw.replace(/\b(?:(?:[a-f0-9]{2}[:-\s]){5}[a-f0-9]{2}|(?:0x)?[a-f0-9]{12})\b/gi, '[地址已隐藏]');
 }
 function errorText(error: unknown) {
   const raw = errorDetail(error);
@@ -72,6 +77,19 @@ function errorText(error: unknown) {
     return '蓝牙连接在读取服务时中断。转动白色面唤醒魔方，退出魔方星球等可能占用连接的应用，再点重新连接。';
   if (/unsupported cube|target BLE services/i.test(raw)) return '设备未提供上游驱动支持的 GAN GATT 服务。';
   return raw;
+}
+
+function connectionFailureStage(stage: string, error: unknown) {
+  if (stage !== '建链/读取服务') return stage;
+  const detail = errorDetail(error);
+  if (/MAC address/i.test(detail)) return '获取设备地址';
+  if (/retrieve characteristics/i.test(detail)) return '读取特征';
+  if (/retrieve services|target BLE services/i.test(detail)) return '读取服务';
+  return stage;
+}
+
+function isNetworkError(error: unknown) {
+  return (error instanceof Error || error instanceof DOMException) && error.name === 'NetworkError';
 }
 
 export class GanInput {
@@ -97,6 +115,9 @@ export class GanInput {
   private conn: GanCubeConnection | null = null;
   private opening: Promise<GanCubeConnection> | null = null;
   private connectionVersion = 0;
+  private connectionMode: OpenDevice | undefined;
+  private pickerNext = false;
+  private gattSettlesAt = -Infinity;
   private sub: Subscription | null = null;
   private chosen: GrantedDevice | null = null;
   private lastDevice: GrantedDevice | null = null;
@@ -127,6 +148,7 @@ export class GanInput {
   get ready() {
     return this.status === 'connected' && !!this.physical && this.moveProven && this.pose.aligned;
   }
+  get preferPickerNext() { return this.pickerNext; }
   get hasLastDevice() { return !!this.lastDeviceId; }
   get rememberedId() { return this.lastDeviceId; }
   get rememberedName() { return this.lastDevice?.name || (this.status === 'connected' ? this.name : '') || this.watch?.granted?.name || ''; }
@@ -135,9 +157,15 @@ export class GanInput {
     return this.status === 'connected' && this.conn ? normalizeMac(this.conn.deviceMAC) : null;
   }
   get autoReconnecting() { return this.automatic || this.reconnectAt !== null; }
-  get autoWatching() { return !!this.watch && (this.status === 'off' || (this.quietAuto && this.status !== 'connected')); }
+  get autoWatchPaused() { return (this.watch?.failures ?? 0) >= maxBackgroundFailures; }
+  get autoWatching() { return !!this.watch && !this.autoWatchPaused && (this.status === 'off' || (this.quietAuto && this.status !== 'connected')); }
   private note(text: string, at: number) {
     this.log = [{ at, text }, ...this.log].slice(0, 80);
+  }
+
+  private noteConnectionFailure(stage: string, mode: OpenDevice, error: unknown, at: number) {
+    const connected = this.chosen?.gatt?.connected ?? '未知';
+    this.note(`连接失败 · ${stage} · ${mode} · gatt.connected=${connected} · ${errorDetail(error, true)}`, at);
   }
 
   begin(at: number) {
@@ -166,6 +194,7 @@ export class GanInput {
   }
   transportReady(name: string, at: number) {
     this.name = name;
+    this.pickerNext = false;
     this.status = 'syncing';
     this.waitSince = at;
     if (!this.quietAuto) this.note('GATT 已连接，等待有效的设备块状态。', at);
@@ -185,7 +214,8 @@ export class GanInput {
   }
   private freshScramblePose(at: number) {
     const age = at - this.pose.lastAt;
-    return age >= 0 && age <= poseFreshMs ? this.pose.latest : null;
+    // Gen4 timestamps MOVE before awaiting its FIFO flush, so GYRO can arrive first with a later timestamp.
+    return age >= -scramblePoseFutureToleranceMs && age <= poseFreshMs ? this.pose.latest : null;
   }
   voteScramblePose(move: Turn, at: number) {
     if (!this.scrambleAlignment || !isScramblePoseTurn(move) || this.initialVotePending) return;
@@ -213,12 +243,14 @@ export class GanInput {
     }
   }
   align(at: number, displayed?: Quaternion | 'whiteTop') {
-    // An explicit drag or quick alignment supersedes the automatic assumption.
-    this.armScrambleAlignment(false);
     if (this.status !== 'connected' || !this.pose.align(at, displayed)) {
+      this.note(this.status === 'connected' ? '姿态对齐失败，未收到新鲜姿态，请轻晃魔方后再试。' :
+        '姿态对齐失败，请先连接并同步实体块状态。', at);
       this.change();
       return false;
     }
+    // Only a confirmed calibration supersedes the automatic alignment state.
+    this.armScrambleAlignment(false);
     this.note(displayed === 'whiteTop' ? '已对齐白顶绿前。' :
       displayed ? '已保存拖动校准的方向。' : '已对齐白底绿前。', at);
     this.publishReady();
@@ -228,7 +260,7 @@ export class GanInput {
 
   startAutoWatch(open: typeof connectGanCube, getMac: (id: string) => string) {
     if (this.watch) return;
-    const watch: AutoWatch = { open, getMac, granted: null, retryAfter: -Infinity };
+    const watch: AutoWatch = { open, getMac, granted: null, failures: 0, retryAfter: -Infinity };
     this.watch = watch;
     this.change();
     void this.findGrantedDevice(watch);
@@ -259,20 +291,18 @@ export class GanInput {
   }
 
   private tryBackground(watch: AutoWatch, woke = false) {
-    if (this.watch !== watch || !watch.granted || this.reconnectAt !== null ||
+    if (this.watch !== watch || this.autoWatchPaused || !watch.granted || this.reconnectAt !== null ||
         (this.status !== 'off' && this.status !== 'fault')) return;
-    // React immediately to the first advertisement, but pace repeated wakes.
-    if (woke) {
-      const now = performance.now();
-      if (now < watch.retryAfter) return;
-      watch.retryAfter = now + wakeRetryMs;
-    }
+    // Both advertisements and polling honor the same cooldown after a failure.
+    const now = performance.now();
+    if (now < watch.retryAfter) return;
+    if (woke) watch.retryAfter = now + wakeRetryMs;
     void this.connect('', watch.open, async () => null, 'background');
   }
 
   private waitForWake(watch: AutoWatch, at: number) {
     const granted = watch.granted;
-    if (!granted || this.reconnectAt !== null) return;
+    if (!granted || this.autoWatchPaused || this.reconnectAt !== null) return;
     if (!watch.waitingLogged) {
       this.note('等待已授权的魔方唤醒。', at);
       watch.waitingLogged = true;
@@ -299,9 +329,15 @@ export class GanInput {
   private pauseMonitoring(watch: AutoWatch) {
     const scan = watch.scan;
     watch.scan = undefined;
-    scan?.abort();
+    const wasScanning = !!scan && !scan.signal.aborted;
+    if (wasScanning) {
+      scan.abort();
+      // The App may stop its watcher before invoking connect from the button.
+      this.gattSettlesAt = performance.now() + gattSettleMs;
+    }
     clearInterval(watch.poll);
     watch.poll = undefined;
+    return wasScanning;
   }
 
   stopAutoWatch() {
@@ -328,10 +364,19 @@ export class GanInput {
 
   private standby(watch: AutoWatch, reason: string, at: number) {
     this.quietAuto = this.automatic = false;
-    this.status = 'off';
-    this.error = '';
-    if (watch.failure !== reason) this.note('后台连接暂未成功：' + reason, at);
-    watch.failure = reason;
+    watch.failures++;
+    this.note(`后台连接失败（${watch.failures}/${maxBackgroundFailures}）：${reason}`, at);
+    if (this.autoWatchPaused) {
+      this.status = 'fault';
+      this.reconnectAt = null;
+      this.pauseMonitoring(watch);
+      this.error = '后台连接连续失败，已暂停自动重连。请点「选择其他设备」重新选择同一块魔方，并检查是否有其他标签页正在连接。';
+      this.note(this.error, at);
+    } else {
+      this.status = 'off';
+      this.error = '';
+      watch.retryAfter = at + wakePollMs * 2 ** (watch.failures - 1);
+    }
     this.cancelConnection();
     this.waitForWake(watch, at);
     this.change();
@@ -339,6 +384,8 @@ export class GanInput {
 
   private lose(reason: string, at: number, reconnect = true) {
     if (this.status === 'fault' || this.status === 'off') return;
+    if (reconnect && this.status === 'syncing' && this.connectionMode)
+      this.noteConnectionFailure('同步首次块状态', this.connectionMode, reason, at);
     const watch = reconnect ? this.watch : null;
     if (watch && this.quietAuto && this.status !== 'connected') return this.standby(watch, reason, at);
     const waiting = watch?.granted && this.status === 'connected';
@@ -373,9 +420,12 @@ export class GanInput {
       if (conn) await conn.disconnect();
       else if (opening || chosen?.gatt?.connected) chosen?.gatt?.disconnect();
     } catch { /* Browser may already have dropped GATT. */ }
-    // A cancelled GATT open can still resolve. Drain it before the next open.
-    if (opening && !conn) {
-      try { await (await opening).disconnect(); } catch { /* The pending connection was cancelled. */ }
+    try {
+      if (opening && !conn) await (await opening).disconnect();
+    } catch { /* A failed open may have connected GATT before rejecting. */ }
+    finally {
+      // Only clean up the captured device, after the old open has settled.
+      try { if (chosen?.gatt?.connected) chosen.gatt.disconnect(); } catch { /* Browser may already have dropped GATT. */ }
     }
   }
 
@@ -383,24 +433,36 @@ export class GanInput {
     askMac: (deviceName: string, canReadAdvertisements: boolean) => Promise<string | null>, mode: OpenDevice = 'preferred') {
     if (this.status === 'connecting' || this.status === 'syncing' || this.status === 'connected') return;
     const watch = this.watch;
-    if (mode === 'background' && !watch?.granted) return;
+    const effectiveMode = mode === 'preferred' && this.pickerNext ? 'picker' : mode;
+    const manualAttempt = effectiveMode === 'preferred' || effectiveMode === 'picker';
+    if (!manualAttempt && this.autoWatchPaused) return;
+    if (effectiveMode === 'background' && !watch?.granted) return;
+    if (watch && manualAttempt) {
+      watch.failures = 0;
+      watch.retryAfter = -Infinity;
+    }
     const manual = normalizeMac(input);
     if (input.trim() && !manual) {
       this.error = 'MAC 应为 6 个十六进制字节。';
       this.change();
       return;
     }
+    if (manualAttempt) this.pickerNext = false;
     this.reconnectAt = null;
-    this.automatic = mode === 'automatic';
+    this.automatic = effectiveMode === 'automatic';
     this.autoRetried = this.automatic;
-    const quiet = mode === 'background' || (this.automatic && !!watch);
+    const quiet = effectiveMode === 'background' || (this.automatic && !!watch);
     this.quietAuto = quiet;
     if (watch) this.pauseMonitoring(watch);
     this.openConnection = open;
     const version = ++this.connectionVersion;
     const isCurrent = () => version === this.connectionVersion;
+    this.connectionMode = effectiveMode;
     this.begin(performance.now());
     let cancelledMac = false;
+    let promptedMac: string | null = null;
+    let usedPreferredDevice = false;
+    let stage = '检查浏览器授权';
     try {
       if (!window.isSecureContext || !("bluetooth" in navigator)) {
         throw new Error('此浏览器未开放 Web Bluetooth，请使用 Windows Chrome / Edge 打开 localhost。');
@@ -411,59 +473,104 @@ export class GanInput {
         if (!isCurrent()) return;
         if (this.closing === closing) this.closing = null;
       }
-      let granted = mode === 'background' ? watch!.granted : mode === 'picker' ? null : this.lastDevice;
+      let granted = effectiveMode === 'background' ? watch!.granted : effectiveMode === 'picker' ? null : this.lastDevice;
       const bluetooth = navigator.bluetooth as { getDevices?: () => Promise<GrantedDevice[]> };
-      if (!granted && mode === 'preferred' && this.lastDeviceId && typeof bluetooth.getDevices === 'function') {
+      if (!granted && effectiveMode === 'preferred' && this.lastDeviceId && typeof bluetooth.getDevices === 'function') {
         const devices = await bluetooth.getDevices().catch(() => []);
         if (!isCurrent()) return;
         granted = devices.find(device => device.id === this.lastDeviceId) ?? null;
       }
-      if ((quiet || mode === 'automatic') && !granted) throw new Error('找不到上次授权的设备。');
-      // Only an explicit action may open a chooser or ask for an address.
-      const opening = open(async (device, isFallback) => {
+      if ((quiet || effectiveMode === 'automatic') && !granted) throw new Error('找不到上次授权的设备。');
+      usedPreferredDevice = effectiveMode === 'preferred' && !!granted;
+      stage = granted ? '建链/读取服务' : '选择设备';
+      this.chosen = granted;
+      if (granted?.gatt?.connected) {
+        granted.gatt.disconnect();
+        this.gattSettlesAt = performance.now() + gattSettleMs;
+      }
+      const settleMs = this.gattSettlesAt - performance.now();
+      if (settleMs > 0) await new Promise(resolve => setTimeout(resolve, Math.ceil(settleMs)));
+      if (!isCurrent()) return;
+
+      // Track each open separately so cancellation drains only the current attempt.
+      const openDevice = (selected: GrantedDevice | null) => this.opening = open(async (device, isFallback) => {
         if (!isCurrent()) throw new DOMException('连接已取消。', 'AbortError');
         this.chosen = device;
+        stage = '建链/读取服务';
         const savedMac = quiet ? normalizeMac(watch?.getMac(device.id) ?? '') : null;
         if (manual || savedMac) return manual ?? savedMac;
         if (this.manualCache && this.manualCache.deviceId === device.id) return this.manualCache.mac;
-        if (!isFallback || quiet || mode === 'automatic') return null;
+        if (promptedMac) return promptedMac;
+        if (!isFallback || quiet || effectiveMode === 'automatic') return null;
 
         // The driver's final fallback keeps the selected device available.
         const address = await askMac(device.name || 'GAN i4', typeof device.watchAdvertisements === 'function');
         if (!isCurrent()) throw new DOMException('连接已取消。', 'AbortError');
         cancelledMac = address === null;
-        return address;
-      }, granted ?? undefined);
-      this.opening = opening;
-      const conn = await opening;
-      if (!isCurrent()) return;
+        return promptedMac = address;
+      }, selected ?? undefined);
+      let conn: GanCubeConnection;
+      try {
+        conn = await openDevice(granted);
+      } catch (error) {
+        const retryDevice = this.chosen;
+        const failedStage = connectionFailureStage(stage, error);
+        if (!manualAttempt || !isCurrent() || !retryDevice || !isNetworkError(error) ||
+            (failedStage !== '读取服务' && failedStage !== '读取特征') || !/GATT Server is disconnected/i.test(errorDetail(error))) throw error;
+        try { retryDevice.gatt?.disconnect(); } catch { /* GATT may already have disconnected. */ }
+        this.gattSettlesAt = performance.now() + gattSettleMs;
+        this.note(`${failedStage}时连接中断，${serviceRetryMs}ms 后重试一次。`, performance.now());
+        this.change();
+        await new Promise(resolve => setTimeout(resolve, serviceRetryMs));
+        if (!isCurrent()) return;
+        // Reuse the selected device so a manual retry cannot open a second chooser.
+        conn = await openDevice(retryDevice);
+      }
+      if (!isCurrent()) {
+        // closeTransport owns this late connection and its captured raw GATT handle.
+        await this.closing;
+        return;
+      }
       this.opening = null;
       this.conn = conn;
+      stage = '首次读取块状态';
       this.transportReady(conn.deviceName, performance.now());
       this.sub = conn.events$.subscribe(event => this.ingest(event));
-      await this.requestFacelets(performance.now());
+      await this.requestFacelets(performance.now(), true);
     } catch (error) {
-      if (!isCurrent()) return;
-      const reason = cancelledMac ? '已取消输入蓝牙地址。' :
-        error instanceof DOMException && error.name === 'NotFoundError'
+      if (!isCurrent()) {
+        await this.closing;
+        return;
+      }
+      let reason = cancelledMac ? '已取消输入蓝牙地址。' :
+        stage === '选择设备' && error instanceof DOMException && error.name === 'NotFoundError'
           ? '未选择设备。唤醒魔方后可重试。' : errorText(error);
       const at = performance.now();
+      stage = connectionFailureStage(stage, error);
+      if (mode === 'preferred' && isNetworkError(error) &&
+          (stage === '建链/读取服务' || stage === '读取服务' || stage === '读取特征')) {
+        this.pickerNext = true;
+        this.lastDevice = null;
+        reason = `${usedPreferredDevice ? '缓存的' : ''}蓝牙连接在建链或读取服务时中断。转动白色面唤醒魔方后，点「重新扫描连接」，在蓝牙列表里选择同一块魔方。`;
+      }
+      this.noteConnectionFailure(stage, effectiveMode, error, at);
       if (quiet && watch) this.standby(watch, reason, at);
-      else this.lose(mode === 'automatic' ? '自动重连失败。' + reason : reason, at, false);
+      else this.lose(effectiveMode === 'automatic' ? '自动重连失败。' + reason : reason, at, false);
+      await this.closing;
     }
   }
   async disconnect() {
     this.stopAutoWatch();
     this.reconnectAt = null;
     this.lose('蓝牙已断开；重连后请重新对齐方向。', performance.now(), false);
-    // lose() closes the transport and invalidates unfinished attempts immediately.
+    await this.closing;
   }
   async requestState(at = performance.now()) {
     if (this.status === 'connected' && at - this.commands.lastBatteryAt >= deviceInfoRetryMs)
       this.commands.refreshBattery = true;
     await this.requestFacelets(at);
   }
-  private async requestFacelets(at: number) {
+  private async requestFacelets(at: number, initial = false) {
     const conn = this.conn;
     const commands = this.commands;
     if (!conn || at - this.lastRequest < 350) return;
@@ -478,6 +585,8 @@ export class GanInput {
     try {
       await conn.sendCubeCommand({ type: 'REQUEST_FACELETS' });
     } catch (error) {
+      // The first write is part of opening the transport. Later reads can retry normally.
+      if (initial) throw error;
       if (this.conn === conn) {
         this.note('读取设备状态失败：' + errorText(error), at);
         this.change();
@@ -643,7 +752,8 @@ export class GanInput {
           if (this.watch) {
             this.pauseMonitoring(this.watch);
             if (this.lastDevice) this.watch.granted = this.lastDevice;
-            this.watch.failure = undefined;
+            // Count a connection as successful once the first valid snapshot arrives.
+            this.watch.failures = 0;
             this.watch.waitingLogged = false;
             this.watch.retryAfter = -Infinity;
           }
@@ -677,12 +787,16 @@ export class GanInput {
         const recovered = event.localTimestamp === null;
         if (!recovered) this.autoRetried = false;
         let firstScrambleMove: Turn | undefined;
-        if (this.scrambleAlignment === 'armed' && !recovered && !this.ahead && isSolved(this.physical)) {
+        // A missed attempt can retry on the next live departure from a solved cube.
+        const retryAlignment = this.scrambleAlignment === 'missed' && !this.pose.aligned;
+        if ((this.scrambleAlignment === 'armed' || retryAlignment) && !recovered && !this.ahead && isSolved(this.physical)) {
           const sample = this.freshScramblePose(event.localTimestamp ?? at);
           if (!this.pose.aligned) {
             // A non-L/R turn can establish readiness until the first eligible L/R vote.
             this.temporaryScramblePose = !!sample && this.pose.align(at, 'whiteTop', sample);
-            this.note(this.pose.aligned ? '打乱首转已对齐白顶绿前。' : '打乱首转未取得新鲜姿态，请轻晃后对齐方向。', at);
+            const attemptLabel = retryAlignment ? '复原态重试' : '打乱首转';
+            this.note(this.pose.aligned ? `${attemptLabel}已对齐白顶绿前。` :
+              `${attemptLabel}未取得新鲜姿态，请轻晃后对齐方向。`, at);
           }
           if (sample && isScramblePoseTurn(event.move)) {
             this.scrambleSamples.push(sample);
@@ -732,5 +846,16 @@ export class GanInput {
     if (!this.pose.latest) return '未收到姿态 · 检查陀螺仪与省电模式';
     if (at - this.pose.lastAt > poseFreshMs) return '暂未收到新姿态 · 请轻晃魔方';
     return this.pose.aligned ? '实时姿态' : '姿态可用 · 待对齐';
+  }
+
+  get poseAlignmentHint() {
+    if (this.status !== 'connected') return '等待同步实体块状态。';
+    if (!this.scrambleAlignment || this.scrambleAlignment === 'done') return '请手动对齐当前握持方向。';
+    if (this.ahead) return '等待历史面转补齐后再试。';
+    const restored = this.physical && isSolved(this.physical);
+    if (this.scrambleAlignment === 'missed') return restored
+      ? '首转错过，白顶绿前转一面重试，或手动对齐。'
+      : '首转错过，请复原后重试，或手动对齐。';
+    return restored ? '等待复原态首转，请白顶绿前握持。' : '实体未复原，请先复原或手动对齐。';
   }
 }

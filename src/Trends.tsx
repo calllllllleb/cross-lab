@@ -2,13 +2,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { frames } from './cube.ts';
 import { Icon } from './Icons.tsx';
-import { cfopPhaseColors, cfopRatioBuckets } from './Lab.tsx';
+import { cfopPhaseColors, cfopRatioBuckets } from './historySummary.ts';
 import { analyzeSolve } from './solveAnalysis.ts';
 import { questionStart, type Input, type Result } from './training.ts';
 import {
   dailyTrendPoints, fullSolves, sessionTrendPoints, trendMetrics, trendPoints,
   type TrendMetric,
 } from './trends.ts';
+import { analyzeLongTermBottlenecks, type SlowCaseStat } from './bottleneckAnalysis.ts';
+import { drillCaseFromStat } from './caseDrill.ts';
+import type { CaseDrillConfig } from './CaseDrill.tsx';
+import { buildSessionReport } from './sessionReport.ts';
+import { SessionReportCard, type ReportScopeOption } from './SessionReport.tsx';
 
 type TrendView = 'day' | 'session' | 'solve';
 type SeriesDef = { key: string; label: string; color: string; bold?: boolean };
@@ -248,8 +253,9 @@ function cachedTrendRecord(record: Result): TrendRecordCache {
   return cached;
 }
 
-export function Trends({ history, openReview, startPractice }:
-  { history: Result[]; openReview: (record: Result) => void; startPractice: () => void }) {
+export function Trends({ history, openReview, startPractice, startDrill }:
+  { history: Result[]; openReview: (record: Result) => void; startPractice: () => void;
+    startDrill?: (config: CaseDrillConfig) => void }) {
   const [source, setSource] = useState<Input>(() => !fullSolves(history, 'gan').length && fullSolves(history, 'sim').length ? 'sim' : 'gan');
   const [view, setView] = useState<TrendView>('day');
   const [metric, setMetric] = useState<TrendMetric>('elapsed');
@@ -259,8 +265,33 @@ export function Trends({ history, openReview, startPractice }:
   const [selectedDayKey, selectDayKey] = useState('');
   const [selectedSessionId, selectSessionId] = useState('');
   const [selectedId, selectId] = useState('');
+  const [diagWindow, setDiagWindow] = useState(200);
+  const [diagTab, setDiagTab] = useState<'bottlenecks' | 'cases'>('bottlenecks');
+  const [caseStage, setCaseStage] = useState<'PLL' | 'OLL' | 'F2L'>('PLL');
+  const [reportScope, setReportScope] = useState<'session' | 'day' | 'selected'>('session');
 
   const records = useMemo(() => fullSolves(history, source), [history, source]);
+  const bottleneckReport = useMemo(
+    () => source === 'gan' && records.length >= 10
+      ? analyzeLongTermBottlenecks(history, { limit: diagWindow, source })
+      : null,
+    [history, source, records.length, diagWindow],
+  );
+  const activeSlowCases: SlowCaseStat[] = bottleneckReport
+    ? (caseStage === 'PLL' ? bottleneckReport.slowPll : caseStage === 'OLL' ? bottleneckReport.slowOll : bottleneckReport.slowF2l)
+    : [];
+  const launchSingleDrill = (stat: SlowCaseStat) => {
+    if (!startDrill) return;
+    const item = drillCaseFromStat(stat);
+    if (!item) return;
+    startDrill({ stage: item.stage, title: item.label, queue: [item], slot: item.slot });
+  };
+  const launchTopDrill = (stage: 'PLL' | 'OLL' | 'F2L', list: SlowCaseStat[]) => {
+    if (!startDrill) return;
+    const queue = list.slice(0, 5).map(drillCaseFromStat).filter((x): x is NonNullable<typeof x> => x !== null);
+    if (!queue.length) return;
+    startDrill({ stage, title: `最慢 Top ${queue.length} ${stage}`, queue, slot: queue[0].slot });
+  };
   const dayPoints = useMemo(() => view === 'day' ? dailyTrendPoints(records, metric, dayLimit) : [], [records, view, metric, dayLimit]);
   const sessionPoints = useMemo(() => view === 'session' ? sessionTrendPoints(records, metric, sessionLimit) : [], [records, view, metric, sessionLimit]);
   const solvePoints = useMemo(() => view === 'solve' ? trendPoints(records, metric, solveLimit) : [], [records, view, metric, solveLimit]);
@@ -409,6 +440,57 @@ export function Trends({ history, openReview, startPractice }:
     };
   }, [breakdownRecords]);
 
+  const latestGanDay = useMemo(
+    () => source === 'gan' && records.length ? dailyTrendPoints(records, 'elapsed', 1).at(-1) ?? null : null,
+    [source, records],
+  );
+  const latestGanSession = useMemo(
+    () => source === 'gan' && records.length ? sessionTrendPoints(records, 'elapsed', 1).at(-1) ?? null : null,
+    [source, records],
+  );
+  const customSelectedGroup = useMemo(() => {
+    if (source !== 'gan') return null;
+    if (isDay && selectedDay && latestGanDay && selectedDay.day !== latestGanDay.day) {
+      return { label: selectedDay.day, title: `${selectedDay.day} 全天复盘`, records: selectedDay.records };
+    }
+    if (isSession && selectedSession && latestGanSession && selectedSession.id !== latestGanSession.id) {
+      return {
+        label: `第 ${selectedSession.number} 轮`,
+        title: `第 ${selectedSession.number} 轮复盘 · ${formatSessionSpan(selectedSession.startAt, selectedSession.endAt)}`,
+        records: selectedSession.records,
+      };
+    }
+    return null;
+  }, [source, isDay, isSession, selectedDay, latestGanDay, selectedSession, latestGanSession]);
+
+  const effectiveScope = reportScope === 'selected' && !customSelectedGroup ? 'session' : reportScope;
+  const reportScopes = useMemo<ReportScopeOption[]>(() => {
+    const list: ReportScopeOption[] = [];
+    if (latestGanSession) list.push({ id: 'session', label: '最近一轮' });
+    if (latestGanDay && (!latestGanSession || latestGanDay.count !== latestGanSession.count)) {
+      list.push({ id: 'day', label: '最新一天' });
+    }
+    if (customSelectedGroup) list.push({ id: 'selected', label: `所选 ${customSelectedGroup.label}` });
+    return list;
+  }, [latestGanSession, latestGanDay, customSelectedGroup]);
+
+  const sessionReport = useMemo(() => {
+    if (source !== 'gan') return null;
+    if (effectiveScope === 'selected' && customSelectedGroup) {
+      return buildSessionReport(history, customSelectedGroup.records, { scopeTitle: customSelectedGroup.title });
+    }
+    if (effectiveScope === 'day' && latestGanDay) {
+      return buildSessionReport(history, latestGanDay.records, { scopeTitle: `今日复盘 · ${latestGanDay.day}` });
+    }
+    if (latestGanSession) {
+      return buildSessionReport(history, latestGanSession.records, {
+        scopeTitle: `本轮复盘 · 第 ${latestGanSession.number} 轮`,
+        scopeSubtitle: formatSessionSpan(latestGanSession.startAt, latestGanSession.endAt),
+      });
+    }
+    return null;
+  }, [source, history, effectiveScope, customSelectedGroup, latestGanDay, latestGanSession]);
+
   const activeSeries = isDay ? daySeries : isSession ? sessionSeries : solveSeries;
   const activeSelectedIdx = isDay ? selectedDayIdx : isSession ? selectedSessionIdx : selectedSolveIdx;
   const groupSolveTotal = groupedPoints ? groupedPoints.reduce((s, p) => s + p.count, 0) : 0;
@@ -438,6 +520,16 @@ export function Trends({ history, openReview, startPractice }:
       <dl className="kpi-strip">
         {kpis.map(([label, value]) => <div className="card kpi-card" key={label}><dt>{label}</dt><dd>{format(value)}</dd></div>)}
       </dl>
+
+      {sessionReport && <SessionReportCard
+        report={sessionReport}
+        scopes={reportScopes}
+        activeScope={effectiveScope}
+        onScopeChange={id => setReportScope(id as 'session' | 'day' | 'selected')}
+        onSelectStageMetric={m => setMetric(m)}
+        openReview={openReview}
+        startDrill={startDrill}
+      />}
 
       <section className="card trend-plot">
         <div className="trend-plot-head">
@@ -482,9 +574,19 @@ export function Trends({ history, openReview, startPractice }:
               ariaLabel={trendMetrics[metric] + (isDay ? '按天趋势，横轴为日期。可点击图表或用下方滑块定位。'
                 : isSession ? '按练习轮次趋势，横轴为轮次编号。可点击图表或用下方滑块定位。'
                 : '趋势，横轴为练习次数。可点击图表或用下方滑块定位。')}
-              onSelect={idx => isDay ? selectDayKey(dayPoints[idx].day)
-                : isSession ? selectSessionId(sessionPoints[idx].id)
-                : selectId(solvePoints[idx].record.id)} />}
+              onSelect={idx => {
+                if (isDay) {
+                  const next = dayPoints[idx].day;
+                  selectDayKey(next);
+                  if (latestGanDay && next !== latestGanDay.day) setReportScope('selected');
+                } else if (isSession) {
+                  const next = sessionPoints[idx].id;
+                  selectSessionId(next);
+                  if (latestGanSession && next !== latestGanSession.id) setReportScope('selected');
+                } else {
+                  selectId(solvePoints[idx].record.id);
+                }
+              }} />}
         {isDay && selectedDay ? <div className="trend-selected">
           <div>
             <strong>{selectedDay.day} · 日均 {format(selectedDay.avg)}</strong>
@@ -533,6 +635,182 @@ export function Trends({ history, openReview, startPractice }:
             <div className="breakdown-tile-bar"><i style={{ width: stage.sharePct + '%', background: stage.color }} /></div>
           </button>)}
         </div>
+      </section>}
+
+      {bottleneckReport && bottleneckReport.difficultySummary.solveCount >= 10 && <section className="card bottleneck-panel" aria-label="长期个人瓶颈与慢局面分析">
+        <div className="bottleneck-head">
+          <div>
+            <h2>长期能力与瓶颈分析</h2>
+            <p className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+              最近 {bottleneckReport.difficultySummary.solveCount} 把 GAN 全还原 · 均速 {(bottleneckReport.difficultySummary.avgElapsedMs / 1000).toFixed(2)} s · 互斥归因不重复记账
+            </p>
+          </div>
+          <div className="bottleneck-controls">
+            <div className="seg sm" role="tablist" aria-label="分析视角">
+              <button type="button" role="tab" aria-selected={diagTab === 'bottlenecks'} aria-pressed={diagTab === 'bottlenecks'}
+                onClick={() => setDiagTab('bottlenecks')}>瓶颈排行</button>
+              <button type="button" role="tab" aria-selected={diagTab === 'cases'} aria-pressed={diagTab === 'cases'}
+                onClick={() => setDiagTab('cases')}>慢局面排行</button>
+            </div>
+            <select aria-label="诊断样本范围" value={diagWindow} onChange={e => setDiagWindow(Number(e.target.value))}>
+              <option value="100">近 100 把</option>
+              <option value="200">近 200 把</option>
+              <option value="500">近 500 把</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="bottleneck-kpis">
+          <div className="bn-kpi">
+            <span>平均可压缩超额</span>
+            <strong className="accent">{(bottleneckReport.avgTotalExcessMs / 1000).toFixed(2)} s/把</strong>
+          </div>
+          <div className="bn-kpi">
+            <span>F2L 平均多余步数</span>
+            <strong>+{bottleneckReport.avgF2lExtraHtm.toFixed(1)} 步</strong>
+          </div>
+          <div className="bn-kpi">
+            <span>平均转体（可免）</span>
+            <strong>{bottleneckReport.avgRotationsPerSolve.toFixed(2)} 次 <small>({bottleneckReport.unnecessaryRotationsPerSolve.toFixed(2)})</small></strong>
+          </div>
+          <div className="bn-kpi" title="基于你个人局面难度模型：负值代表在同难度局面下发挥快于前期期望，正值代表慢于前期期望">
+            <span>难度校正发挥</span>
+            <strong className={bottleneckReport.difficultySummary.avgCaseDeltaMs <= 0 ? 'emerald' : 'accent'}>
+              {bottleneckReport.difficultySummary.avgCaseDeltaMs > 0 ? '+' : ''}
+              {(bottleneckReport.difficultySummary.avgCaseDeltaMs / 1000).toFixed(2)} s
+            </strong>
+          </div>
+        </div>
+
+        {diagTab === 'bottlenecks' ? <>
+          {bottleneckReport.topFocus && bottleneckReport.buckets[0] && <div className="bn-focus-banner">
+            <span className="pill signal">优先关注</span>
+            <strong>{bottleneckReport.buckets[0].title}</strong>
+            <span>{bottleneckReport.buckets[0].detail} {bottleneckReport.topFocus}</span>
+            {startDrill && (() => {
+              const topId = bottleneckReport.buckets[0].id;
+              const targetStage = topId === 'last-layer'
+                ? (bottleneckReport.slowPll.length ? 'PLL' : 'OLL')
+                : 'F2L';
+              const list = targetStage === 'PLL' ? bottleneckReport.slowPll
+                : targetStage === 'OLL' ? bottleneckReport.slowOll : bottleneckReport.slowF2l;
+              if (!list.length) return null;
+              return <button type="button" className="btn primary sm" style={{ marginLeft: 'auto' }}
+                onClick={() => launchTopDrill(targetStage, list)}>
+                去刷最慢 {targetStage} ▶
+              </button>;
+            })()}
+          </div>}
+
+          <div className="bn-list">
+            {bottleneckReport.buckets.map((bucket, idx) => {
+              const barPct = Math.max(4, Math.round(bucket.sharePct));
+              return <div className="bn-row" key={bucket.id}>
+                <div className="bn-row-top">
+                  <div className="bn-row-title">
+                    <span className={'bn-rank' + (idx === 0 ? ' is-top' : '')}>{idx + 1}</span>
+                    <b>{bucket.title}</b>
+                  </div>
+                  <div className="bn-row-metrics">
+                    <strong className="mono">{(bucket.avgLossMs / 1000).toFixed(2)} s</strong>
+                    <span className="muted mono">{bucket.sharePct.toFixed(0)}%</span>
+                  </div>
+                </div>
+                <div className="bn-bar" aria-hidden="true">
+                  <i className={idx === 0 ? 'is-top' : ''} style={{ width: barPct + '%' }} />
+                </div>
+                <div className="bn-row-foot">
+                  <span className="bn-detail">{bucket.detail}</span>
+                  {bucket.examples.length > 0 && <div className="bn-examples">
+                    {bucket.examples.map((ex, i) => <button key={ex.record.id + '-' + i} type="button" className="bn-ex-btn"
+                      title={`${ex.segmentLabel ?? ''} #${ex.step ?? ''} · ${ex.note}`}
+                      onClick={() => openReview(ex.record)}>
+                      +{(ex.lossMs / 1000).toFixed(2)}s ↗
+                    </button>)}
+                  </div>}
+                </div>
+              </div>;
+            })}
+          </div>
+
+          {bottleneckReport.slowBigrams.length > 0 && <div className="bn-bigrams">
+            <div className="bn-subhead">最慢 / 高卡顿手系动作（已过滤常规快手法噪音）</div>
+            <div className="bn-bigram-chips">
+              {bottleneckReport.slowBigrams.map(bg => <div className="bn-bigram-chip" key={bg.key}
+                title={`近 ${bottleneckReport.difficultySummary.solveCount} 把共出现 ${bg.count} 次，卡顿率 ${bg.stallRatePct.toFixed(0)}%，卡顿累计失分 ${(bg.totalLossMs / 1000).toFixed(2)} s`}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                  <b className="mono">{bg.key}</b>
+                  <span className={'diag-tag ' + (bg.kind === '换手/换握' ? 'is-rot' : bg.kind === '找块回拨' ? 'is-hid' : '')}>{bg.kind}</span>
+                </div>
+                <span className="mono">P50 {Math.round(bg.p50Ms)}ms · P90 {Math.round(bg.p90Ms)}ms</span>
+                <small>{bg.count} 次 · 卡顿率 {bg.stallRatePct.toFixed(0)}%</small>
+              </div>)}
+            </div>
+          </div>}
+        </> : <div className="bn-cases">
+          <div className="bn-cases-head">
+            <div className="seg sm" role="tablist" aria-label="慢局面阶段">
+              {(['PLL', 'OLL', 'F2L'] as const).map(stage => <button key={stage} type="button" role="tab"
+                aria-selected={caseStage === stage} aria-pressed={caseStage === stage}
+                onClick={() => setCaseStage(stage)}>
+                {stage === 'PLL' ? 'PLL 慢公式' : stage === 'OLL' ? 'OLL 慢公式' : 'F2L 慢局面'}
+              </button>)}
+            </div>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span className="muted" style={{ fontSize: 11.5 }}>出现 ≥ 3 次，按相对均速排序</span>
+              {startDrill && activeSlowCases.length > 0 && <button type="button" className="btn primary sm"
+                onClick={() => launchTopDrill(caseStage, activeSlowCases)}>
+                连刷最慢 Top {Math.min(5, activeSlowCases.length)} ▶
+              </button>}
+            </div>
+          </div>
+          {activeSlowCases.length === 0 ? <p className="muted" style={{ fontSize: 12.5, padding: '12px 0' }}>
+            当前窗口内出现 ≥ 3 次的 {caseStage} 局面不足，可切换更大范围（如近 500 把）。
+          </p> : <div className="bn-case-table-wrap">
+            <table className="bn-case-table" aria-label={`${caseStage} 慢局面排行`}>
+              <thead>
+                <tr>
+                  <th scope="col">局面</th>
+                  <th scope="col">次数</th>
+                  <th scope="col">均耗</th>
+                  <th scope="col">观察 / 操作</th>
+                  <th scope="col">步数 / 参考</th>
+                  <th scope="col">较均速</th>
+                  <th scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {activeSlowCases.map(item => <tr key={item.id}>
+                  <th scope="row">
+                    <b>{item.label}</b>
+                    {item.group && item.group !== item.label && <small className="muted"> · {item.group}</small>}
+                  </th>
+                  <td className="mono">{item.count}</td>
+                  <td className="mono"><strong>{(item.avgTotalMs / 1000).toFixed(2)}s</strong></td>
+                  <td className="mono muted">
+                    {item.avgObsMs != null ? (item.avgObsMs / 1000).toFixed(2) : '—'} / {item.avgOpMs != null ? (item.avgOpMs / 1000).toFixed(2) : '—'}
+                  </td>
+                  <td className="mono">
+                    {item.avgHtm.toFixed(1)}{item.refHtm != null ? ` / ${item.refHtm}` : ''}
+                    {item.avgExtraHtm != null && item.avgExtraHtm >= 1.5 && <span className="bn-extra-tag">+{item.avgExtraHtm.toFixed(1)}</span>}
+                  </td>
+                  <td className={'mono ' + (item.deltaVsStageAvgMs >= 150 ? 'is-slow-txt' : '')}>
+                    {item.deltaVsStageAvgMs >= 0 ? '+' : ''}{(item.deltaVsStageAvgMs / 1000).toFixed(2)}s
+                  </td>
+                  <td className="bn-case-actions">
+                    {startDrill && <button type="button" className="btn primary sm bn-drill-btn"
+                      onClick={() => launchSingleDrill(item)}>练 ▶</button>}
+                    <button type="button" className="text-btn accent"
+                      title={`打开该局面最慢一把（${item.worstSegmentLabel}）`}
+                      onClick={() => openReview(item.worstRecord)}>
+                      最慢 ↗
+                    </button>
+                  </td>
+                </tr>)}
+              </tbody>
+            </table>
+          </div>}
+        </div>}
       </section>}
     </>}
   </section>;

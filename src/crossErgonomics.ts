@@ -1,6 +1,7 @@
 // XuShuxi — estimate Cross execution in the solver's fixed cube coordinates.
 import { Quaternion, Vector3 } from 'three';
 import { colorNames, combineTurns, faces, turns, vectors, type Face, type Turn } from './cube.ts';
+import { evaluateStepExpectation, type PersonalMoveModel } from './moveModel.ts';
 
 export type CrossStepPlan = {
   worldMove: Turn;
@@ -20,6 +21,8 @@ export type CrossErgonomics = {
   stepPoses: Quaternion[];
   gripSummary: string;
   rotations: number;
+  predictedMs?: number;
+  personalCalibrated?: boolean;
 };
 
 const [U, R, F, D, L, B] = faces.map((_, i) => i);
@@ -125,33 +128,65 @@ const actions = turns.map((_, move) => {
   });
 });
 
-type Choice = { score: number; grip: number; move: number; action: number; previous?: Choice };
+type Choice = { score: number; predictedMs: number; grip: number; move: number; action: number; previous?: Choice };
+type TurnTiming = (local: number, previous?: number, rollMs?: number) => number;
+const personalTimings = new WeakMap<PersonalMoveModel, TurnTiming>();
+
+function crossTiming(model: PersonalMoveModel): TurnTiming {
+  const cached = personalTimings.get(model);
+  if (cached) return cached;
+  const means: (number | null)[] = [];
+  const mean = (local: number, previous: number | undefined, hasRotation: boolean) => {
+    const key = ((previous ?? turns.length) * turns.length + local) * 2 + Number(hasRotation);
+    if (means[key] === undefined) {
+      const prediction = evaluateStepExpectation(model, { role: 'intra', phase: 'Cross', actualMs: 1,
+        localMove: turns[local], prevLocalMove: previous === undefined ? null : turns[previous], hasRotation });
+      means[key] = prediction && (!hasRotation || prediction.tier !== 'global') ? prediction.meanMs : null;
+    }
+    return means[key];
+  };
+  const timing: TurnTiming = (local, previous, rollMs) => {
+    // The gyro model measures the roll and its following turn in one interval.
+    // A roll resets the finger sequence. Fall back to a roll cost when no rotation timing is available.
+    const turn = mean(local, previous, false) ?? (local % 3 === 2 ? half : quarter)[faceOf(local)];
+    return rollMs === undefined ? turn : mean(local, undefined, true) ?? turn + rollMs;
+  };
+  personalTimings.set(model, timing);
+  return timing;
+}
+
+const cheaper = (predictedMs: number, score: number, current: Choice | undefined) =>
+  !current || predictedMs < current.predictedMs || (predictedMs === current.predictedMs && score < current.score);
+
 type Layer = { choices: (Choice | undefined)[]; active: number[] };
 type Boundary = [Layer?, Layer?];
 const statesPerGrip = 9 * 2;
 const groupCount = grips.length * (maxRotations + 1);
 const newLayer = (): Layer => ({ choices: Array(groupCount * statesPerGrip), active: [] });
 
-function advance(source: Boundary | undefined, move: number, remaining: number, target: Layer, scale: number, swap = 0) {
-  function place(gripId: number, rotations: number, wrists: number, previous: Choice | undefined, base: number, linked: boolean) {
+function advance(source: Boundary | undefined, move: number, remaining: number, target: Layer, scale: number,
+    timing: TurnTiming | undefined, swap = 0) {
+  function place(gripId: number, rotations: number, wrists: number, previous: Choice | undefined, base: number, rollMs?: number) {
     // An earlier swap can change the actual preceding turn at this boundary.
     if (previous && faceOf(previous.move) === faceOf(move)) return;
     const grip = grips[gripId];
     if (grip.toWhiteDown > Math.min(remaining, maxRotations - rotations)) return;
     const local = grip.localMoves[move];
     const offset = (rotations * grips.length + gripId) * statesPerGrip;
+    const preceding = previous && rollMs === undefined ? previous.action >> 1 : undefined;
+    const predictedMs = timing ? (previous?.predictedMs ?? 0) + timing(local, preceding, rollMs) : 0;
     for (const { hand, next, costs, links } of actions[local]) {
-      const score = base + swap + (costs[wrists] + (linked ? links[previous!.action] : 0)) * scale;
+      const score = base + swap + (costs[wrists] + (preceding === undefined ? 0 : links[previous!.action])) * scale;
       const id = offset + next[wrists] * 2 + hand;
       const current = target.choices[id];
-      if (current && current.score <= score) continue;
+      if (!cheaper(predictedMs, score, current)) continue;
       if (!current) target.active.push(id);
-      target.choices[id] = { score, grip: gripId, move, action: local * 2 + hand, previous };
+      target.choices[id] = { score, predictedMs, grip: gripId, move, action: local * 2 + hand, previous };
     }
   }
 
   if (!source) {
-    grips.forEach((grip, i) => place(i, 0, 0, undefined, grip.white === D ? 0 : 30 * scale, false));
+    grips.forEach((grip, i) => place(i, 0, 0, undefined, grip.white === D ? 0 : 30 * scale));
     return;
   }
 
@@ -165,15 +200,15 @@ function advance(source: Boundary | undefined, move: number, remaining: number, 
       const group = Math.floor(id / statesPerGrip);
       const rotations = Math.floor(group / grips.length);
       const wrists = (id % statesPerGrip) >> 1;
-      place(previous.grip, rotations, wrists, previous, previous.score, true);
-      if (rotations < maxRotations && previous.score < (rollFrom[group]?.score ?? Infinity)) rollFrom[group] = previous;
+      place(previous.grip, rotations, wrists, previous, previous.score);
+      if (rotations < maxRotations && cheaper(previous.predictedMs, previous.score, rollFrom[group])) rollFrom[group] = previous;
     }
   }
   rollFrom.forEach((previous, group) => {
     if (!previous) return;
     const rotations = Math.floor(group / grips.length);
     for (const { grip, cost } of grips[previous.grip].rolls)
-      place(grip, rotations + 1, 0, previous, previous.score + (cost + rotations * 105) * scale, false);
+      place(grip, rotations + 1, 0, previous, previous.score + (cost + rotations * 105) * scale, cost);
   });
 }
 
@@ -197,7 +232,8 @@ function rotationNotation(from: Quaternion, to: Quaternion) {
   return axis.name + (Math.abs(delta.w) < 1e-6 ? '2' : value > 0 ? "'" : '');
 }
 
-export function evaluateCrossErgonomics(moves: readonly Turn[], reorder = true): CrossErgonomics {
+export function evaluateCrossErgonomics(moves: readonly Turn[], reorder = true, moveModel?: PersonalMoveModel): CrossErgonomics {
+  const timing = moveModel?.ready ? crossTiming(moveModel) : undefined;
   const codes = combineTurns(moves).map(move => moveCodes.get(move)!);
   const layers: Boundary[] = Array.from({ length: codes.length + 1 }, () => []);
   // The integer tie-break preserves the input order when a swap offers no gain.
@@ -205,15 +241,15 @@ export function evaluateCrossErgonomics(moves: readonly Turn[], reorder = true):
   for (const [i, move] of codes.entries()) {
     const source = i === 0 ? undefined : layers[i];
     const remaining = codes.length - i - 1;
-    advance(source, move, remaining, layers[i + 1][0] ??= newLayer(), scale);
+    advance(source, move, remaining, layers[i + 1][0] ??= newLayer(), scale, timing);
     const next = codes[i + 1];
     if (reorder && remaining > 0 && opposite(faceOf(move), faceOf(next)) &&
         (i === 0 || faceOf(codes[i - 1]) !== faceOf(next)) &&
         (i + 2 >= codes.length || faceOf(codes[i + 2]) !== faceOf(move))) {
       // Consume an adjacent opposite pair in the opposite order as another DP branch.
       const intermediate = newLayer();
-      advance(source, next, remaining, intermediate, scale, 1);
-      advance([intermediate], move, remaining - 1, layers[i + 2][1] ??= newLayer(), scale);
+      advance(source, next, remaining, intermediate, scale, timing, 1);
+      advance([intermediate], move, remaining - 1, layers[i + 2][1] ??= newLayer(), scale, timing);
     }
     layers[i] = [];
   }
@@ -224,7 +260,7 @@ export function evaluateCrossErgonomics(moves: readonly Turn[], reorder = true):
     if (!layer) continue;
     for (const id of layer.active) {
       const choice = layer.choices[id]!;
-      if (best && best.score <= choice.score) continue;
+      if (!cheaper(choice.predictedMs, choice.score, best)) continue;
       best = choice;
       rotations = Math.floor(id / (grips.length * statesPerGrip));
     }
@@ -250,5 +286,6 @@ export function evaluateCrossErgonomics(moves: readonly Turn[], reorder = true):
     return step;
   });
   return { moves: steps.map(step => step.worldMove), steps, score: Math.floor((best?.score ?? 0) / scale),
-    startPose: start.pose.clone(), stepPoses: plan.map(step => grips[step.grip].pose.clone()), gripSummary, rotations };
+    startPose: start.pose.clone(), stepPoses: plan.map(step => grips[step.grip].pose.clone()), gripSummary, rotations,
+    ...(timing ? { predictedMs: best?.predictedMs ?? 0, personalCalibrated: true } : {}) };
 }

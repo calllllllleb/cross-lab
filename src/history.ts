@@ -1,20 +1,38 @@
 // XuShuxi — local file history with independent browser caches.
 import type { Result } from './training.ts';
+import type { HistoryEntry, HistoryPointer, HistorySummary } from './historySummary.ts';
+import type { historyBaseline } from './historyCoach.ts';
 const KEY = 'cross-lab.attempts.v1';
 const STORE = 'kv';
 const FILE_URL = '/api/history';
 const FILE_SYNC_KEY = KEY + '.file-sync';
 let fileAvailable = false;
 let knownFileIds = new Set<string>();
+let syncedById = new Map<string, HistoryEntry>();
+// Cached records we previously synced but could not confirm on disk at startup.
+let unverifiedById = new Map<string, HistoryEntry>();
+const compacted = new WeakMap<HistoryEntry, HistoryEntry>();
 
 export type HistoryWriteError = 'quota' | 'permission' | 'unknown';
 type HistoryWriteResult = ({ ok: true } | { ok: false; reason: HistoryWriteError }) & { fileBacked?: boolean };
-type HistoryLoadResult = { records: Result[] | null; fileBacked: boolean; shouldSeedFile: boolean };
+type HistoryLoadResult = { records: HistoryEntry[] | null; fileBacked: boolean; shouldSeedFile: boolean };
 
-const newestFirst = (a: Result, b: Result) => b.date - a.date;
-const poseCount = (record?: Result) => record?.poseSamples?.length ?? 0;
+const newestFirst = (a: HistoryEntry, b: HistoryEntry) => b.date - a.date;
+const isDetail = (record: HistoryEntry): record is Result => 'moves' in record;
+const poseCount = (record?: HistoryEntry) => record && isDetail(record) ? record.poseSamples?.length ?? 0 : 0;
 
-export function loadHistory(): Result[] {
+function compactRecord(record: HistoryEntry): HistoryEntry {
+  const cached = compacted.get(record);
+  if (cached) return cached;
+  const compact: HistoryEntry = isDetail(record) && record.poseSamples?.some(([at]) => !Number.isInteger(at)) ? {
+    ...record, poseSamples: record.poseSamples.map(([at, ...sample]) => [Math.round(at), ...sample]),
+  } : record;
+  // Use the same comparison reference for snapshots and subsequent saves.
+  compacted.set(record, compact);
+  return compact;
+}
+
+export function loadHistory(): HistoryEntry[] {
   try {
     const items = JSON.parse(localStorage.getItem(KEY) ?? '[]');
     return Array.isArray(items) ? items : [];
@@ -53,12 +71,12 @@ async function databaseRequest<T>(mode: IDBTransactionMode, run: (store: IDBObje
   } finally { db.close(); }
 }
 
-export function mergeHistory(preferred: Result[], additional: Result[]): Result[] {
+export function mergeHistory(preferred: HistoryEntry[], additional: HistoryEntry[]): HistoryEntry[] {
   const records = new Map(preferred.map(record => [record.id, record]));
   for (const record of additional) {
     const current = records.get(record.id);
     if (!current) records.set(record.id, record);
-    else if (poseCount(record) > poseCount(current)) records.set(record.id, { ...current, poseSamples: record.poseSamples });
+    else if (isDetail(current) && isDetail(record) && poseCount(record) > poseCount(current)) records.set(record.id, { ...current, poseSamples: record.poseSamples });
   }
   return [...records.values()].sort(newestFirst);
 }
@@ -68,12 +86,59 @@ async function readBrowserValue(key: string): Promise<unknown> {
   catch { return null; }
 }
 
-async function readFileHistory(): Promise<{ exists: boolean; records: Result[]; modifiedAt: number } | null> {
+async function historyGet(query: Record<string, string>, timeout = 20000, signal?: AbortSignal) {
+  const deadline = AbortSignal.timeout(timeout);
+  const response = await fetch(FILE_URL + '?' + new URLSearchParams(query), {
+    cache: 'no-store', signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+  });
+  if (!response.ok || !response.headers.get('Content-Type')?.includes('application/json'))
+    throw Object.assign(new Error('历史读取失败 (' + response.status + ')'), { status: response.status });
+  return response;
+}
+
+export async function readHistoryDetail(record: Pick<HistoryPointer, 'id'>, signal?: AbortSignal): Promise<Result> {
+  const response = await historyGet({ view: 'detail', id: record.id }, 20000, signal);
+  const data = await response.json();
+  if (data.record?.id !== record.id || !Array.isArray(data.record.moves)) throw new Error('这条记录暂无回放数据');
+  return data.record;
+}
+
+export async function createReplayShare(id: string): Promise<string> {
+  const response = await fetch(FILE_URL + '?' + new URLSearchParams({ view: 'share', id }), {
+    method: 'POST', signal: AbortSignal.timeout(20000),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || typeof data?.url !== 'string')
+    throw new Error(data?.error ?? '请在训练器内生成分享链接。');
+  return data.url;
+}
+
+export async function readSharedReplay(token: string, signal: AbortSignal): Promise<Result> {
+  const response = await fetch('/api/replay/' + encodeURIComponent(token), {
+    cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
+  });
+  if (!response.ok) throw Object.assign(new Error('无法读取分享回放。'), { status: response.status });
+  const data = await response.json();
+  if (!Array.isArray(data.record?.moves)) throw new Error('这条记录暂无回放数据。');
+  return data.record;
+}
+
+export async function readHistoryCoach<T>(query: Record<string, string>, signal: AbortSignal): Promise<T> {
+  const response = await historyGet({ view: 'coach', ...query }, 60000, signal);
+  return (await response.json()).data;
+}
+
+export async function readHistoryBaseline(exclude: string, signal: AbortSignal): Promise<ReturnType<typeof historyBaseline>> {
+  const response = await historyGet({ view: 'baseline', exclude }, 30000, signal);
+  return (await response.json()).data;
+}
+
+async function readFileHistory(): Promise<{ exists: boolean; records: HistorySummary[]; modifiedAt: number } | null> {
   try {
-    const response = await fetch(FILE_URL, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
-    if (!response.ok || !response.headers.get('Content-Type')?.includes('application/json')) return null;
+    const response = await historyGet({ view: 'summary' });
     const data = await response.json();
-    if (typeof data?.exists !== 'boolean' || !Array.isArray(data.records)) return null;
+    if (typeof data?.exists !== 'boolean' || !Array.isArray(data.records) ||
+        !data.records.every((record: HistorySummary) => record && 'metrics' in record)) return null;
     const modified = Number(response.headers.get('X-History-Modified-Ms') ?? NaN);
     return { exists: data.exists, records: data.records, modifiedAt: Number.isFinite(modified) ? modified : Infinity };
   } catch { return null; }
@@ -83,21 +148,28 @@ function syncIds(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
 }
 
-export async function loadPersistedHistory(localFallback: Result[]): Promise<HistoryLoadResult> {
-  const [file, stored] = await Promise.all([readFileHistory(), readBrowserValue(KEY)]);
-  const persisted: Result[] = Array.isArray(stored) ? stored : [];
+export async function loadPersistedHistory(localFallback: HistoryEntry[]): Promise<HistoryLoadResult> {
+  const [file, stored, storedFileIds] = await Promise.all([
+    readFileHistory(), readBrowserValue(KEY), readBrowserValue(FILE_SYNC_KEY),
+  ]);
+  const persisted: HistoryEntry[] = Array.isArray(stored) ? stored : [];
+  let localIds: unknown;
+  try { localIds = JSON.parse(localStorage.getItem(FILE_SYNC_KEY) ?? 'null'); } catch {}
+  knownFileIds = new Set([...syncIds(localIds), ...syncIds(storedFileIds)]);
   fileAvailable = file !== null;
+  syncedById = new Map();
+  unverifiedById = new Map();
   if (file) {
-    let localIds: unknown;
-    try { localIds = JSON.parse(localStorage.getItem(FILE_SYNC_KEY) ?? 'null'); } catch {}
-    knownFileIds = new Set([...syncIds(localIds), ...syncIds(await readBrowserValue(FILE_SYNC_KEY))]);
     const browserRecords = mergeHistory(persisted, localFallback);
     if (!file.exists) return { records: browserRecords, fileBacked: true, shouldSeedFile: true };
 
-    for (const record of file.records) knownFileIds.add(record.id);
+    for (const record of file.records) {
+      knownFileIds.add(record.id);
+      syncedById.set(record.id, compactRecord(record));
+    }
     // Previously synced IDs missing on disk are deletions, not unsynced additions.
     const additions = browserRecords.filter(record => {
-      if (knownFileIds.has(record.id)) return false;
+      if (!isDetail(record) || knownFileIds.has(record.id)) return false;
       // An explicitly cleared file also supersedes old caches from before this browser synced.
       if (file.records.length === 0 && record.date <= file.modifiedAt) {
         knownFileIds.add(record.id);
@@ -115,7 +187,12 @@ export async function loadPersistedHistory(localFallback: Result[]): Promise<His
   const localById = new Map(localFallback.map(record => [record.id, record]));
   const richer = persisted.length > localFallback.length || persisted.some(record =>
     localById.has(record.id) && poseCount(record) > poseCount(localById.get(record.id)));
-  return { records: richer ? mergeHistory(persisted, localFallback) : null, fileBacked: false, shouldSeedFile: false };
+  const records = richer ? mergeHistory(persisted, localFallback) : null;
+  // Leave previously synced cache rows alone until we have disk evidence.
+  for (const record of records ?? localFallback) {
+    if (knownFileIds.has(record.id)) unverifiedById.set(record.id, compactRecord(record));
+  }
+  return { records, fileBacked: false, shouldSeedFile: false };
 }
 
 function errorReason(error: unknown): HistoryWriteError {
@@ -125,7 +202,7 @@ function errorReason(error: unknown): HistoryWriteError {
   return 'unknown';
 }
 
-function writeLocalMirror(results: Result[]): HistoryWriteResult {
+function writeLocalMirror(results: HistoryEntry[]): HistoryWriteResult {
   try {
     localStorage.setItem(KEY, JSON.stringify(results));
     return { ok: true };
@@ -136,6 +213,7 @@ function writeLocalMirror(results: Result[]): HistoryWriteResult {
 
   let poses = 0;
   const rows = results.toSorted(newestFirst).map(record => {
+    if (!isDetail(record)) return { full: JSON.stringify(record), rank: 0 };
     const { poseSamples, ...lean } = record;
     return { full: JSON.stringify(record), lean: poseSamples ? JSON.stringify(lean) : undefined, rank: poseSamples ? ++poses : 0 };
   });
@@ -162,25 +240,53 @@ function writeLocalMirror(results: Result[]): HistoryWriteResult {
 
 let pendingWrite: Promise<unknown> = Promise.resolve();
 
-async function writeFileHistory(records: Result[]): Promise<boolean> {
-  try {
-    const response = await fetch(FILE_URL, {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(records),
-      signal: AbortSignal.timeout(15000),
-    });
-    return response.ok && (await response.json())?.ok === true;
-  } catch { return false; }
+async function writeFileHistory(patch: { upsert: Result[]; deleteIds: string[] }): Promise<boolean> {
+  let json: string;
+  try { json = JSON.stringify(patch); } catch { return false; }
+  const data = new Blob([json]);
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  let body: BodyInit = json;
+  if (data.size > 32 * 1024 && typeof CompressionStream === 'function') {
+    try {
+      body = await new Response(data.stream().pipeThrough(new CompressionStream('gzip'))).blob();
+      headers['Content-Encoding'] = 'gzip';
+    } catch { /* The original JSON remains available if compression fails. */ }
+  }
+  const timeout = data.size > 256 * 1024 ? 60000 : 20000;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(FILE_URL, { method: 'PATCH', headers, body, signal: AbortSignal.timeout(timeout) });
+      if (response.ok) return (await response.json())?.ok === true;
+      if (![408, 502, 503, 504].includes(response.status)) return false;
+    } catch { /* A retry can recover a transient network failure or timeout. */ }
+    if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 300));
+  }
+  return false;
 }
 
-export async function persistHistory(results: Result[], seedOnly = false, writeFile = true): Promise<HistoryWriteResult> {
-  const compact = results.map((record): Result => record.poseSamples?.some(([at]) => !Number.isInteger(at)) ? {
-    ...record, poseSamples: record.poseSamples.map(([at, ...sample]) => [Math.round(at), ...sample]),
-  } : record);
+export async function persistHistory(results: HistoryEntry[], seedOnly = false, writeFile = true): Promise<HistoryWriteResult> {
+  const compact = results.map(compactRecord);
   const local = writeLocalMirror(compact);
   // Save snapshots in edit order across the file and IndexedDB.
   const write = pendingWrite.then(async (): Promise<HistoryWriteResult> => {
-    const fileBacked = fileAvailable && writeFile ? await writeFileHistory(compact) : undefined;
-    if (fileBacked) for (const record of compact) knownFileIds.add(record.id);
+    let fileBacked: boolean | undefined;
+    if (writeFile && (fileAvailable || !seedOnly)) {
+      const upsert = compact.filter(isDetail).filter(record => (syncedById.get(record.id) ?? unverifiedById.get(record.id)) !== record);
+      const currentIds = new Set(compact.map(record => record.id));
+      const deleteIds = fileAvailable ? [...syncedById.keys()].filter(id => !currentIds.has(id)) : [];
+      if (upsert.length || deleteIds.length) {
+        fileBacked = await writeFileHistory({ upsert, deleteIds });
+        if (fileBacked) {
+          fileAvailable = true;
+          for (const record of upsert) {
+            syncedById.set(record.id, record);
+            unverifiedById.delete(record.id);
+            knownFileIds.add(record.id);
+          }
+          for (const id of deleteIds) syncedById.delete(id);
+        }
+      } else if (fileAvailable) fileBacked = true;
+    }
     const fileIds = fileAvailable ? [...knownFileIds] : undefined;
     if (fileIds) {
       try { localStorage.setItem(FILE_SYNC_KEY, JSON.stringify(fileIds)); } catch {}

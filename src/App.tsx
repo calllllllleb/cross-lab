@@ -4,29 +4,38 @@ import { CubeView } from './CubeView.tsx';
 import { GanInput, isScramblePoseTurn, normalizeMac, type Signal } from './device.ts';
 import { Icon } from './Icons.tsx';
 import {
-  cfopRatioBuckets, FullSolveWorkspace, Lab, Timeline, referenceFor, useFullStageReview,
+  FullSolveWorkspace, Lab, Timeline, referenceFor, useFullStageReview,
   type CrossDrillDevice, type DrillMoveHandler,
 } from './Lab.tsx';
-import { Trends } from './Trends.tsx';
+import { InteractiveTrends } from './InteractiveTrends.tsx';
+import { ReviewHub } from './ReviewHub.tsx';
+import { CaseDrill, type CaseDrillConfig } from './CaseDrill.tsx';
+import { F2lOriginDrill } from './F2lOriginDrill.tsx';
+import { extractF2lOriginContext, type F2lDrillMode, type F2lOriginContext } from './f2lOriginDrill.ts';
 import { createScrambleGuide, guideScramble, solveScramblePath } from './scrambleGuide.ts';
-import { loadHistory, loadPersistedHistory, mergeHistory, persistHistory, type HistoryWriteError } from './history.ts';
-import { analyzeSolve } from './solveAnalysis.ts';
-import { RouteSearch, type CrossReferences } from './solver.ts';
+import { loadHistory, loadPersistedHistory, mergeHistory, persistHistory, readHistoryBaseline, readHistoryDetail,
+  type HistoryWriteError } from './history.ts';
+import { historyMetrics, type HistoryEntry, type HistoryPointer } from './historySummary.ts';
+import { buildPersonalMoveModel } from './moveModel.ts';
+import { buildPersonalStageBenchmark, hydrateStageBenchmark } from './stageBenchmark.ts';
+import { ReplayShare } from './ReplayShare.tsx';
+import { useRefs } from './useReferences.ts';
 import {
-  advance, elapsedLowerBound, invalidate, lowerBoundSeconds, makeResult,
+  advance, estimatedSeconds, invalidate, lowerBoundSeconds, makeResult,
   newAttempt, questionStart, type Attempt, type Input, type Question, type Result,
 } from './training.ts';
 import { solveAverages, trendPoints } from './trends.ts';
 import {
-  apply as applyScramble, colorNames, colors, crossCount, example, faces, frames, fromFacelets, fromGanFacelets,
+  apply as applyScramble, colorNames, colors, crossCount, example, faces, fromFacelets, fromGanFacelets,
   fromGanTurn, goal, hasPair, invert, isSolved, modeNames, netHtm, parseTurns, piecesFor, qtm, randomScramble,
-  slotNames, slots, solved, toFacelets, toGanTurn, type Face, type Mode, type Target, type Turn,
+  slotNames, slots, solved, toFacelets, toGanTurn, type Face, type Mode, type Slot, type Target, type Turn,
 } from './cube.ts';
 import { poseFreshMs } from './pose.ts';
 import { recordPose, type PoseSample } from './solvePose.ts';
 
-type Tab = 'train' | 'lab' | 'history' | 'trends';
-type ReturnTab = 'train' | 'history' | 'trends';
+type Tab = 'train' | 'lab' | 'history' | 'trends' | 'review' | 'drill' | 'f2l-drill';
+type ReturnTab = 'train' | 'history' | 'trends' | 'review';
+type HistorySortKey = 'date' | 'elapsed' | 'tps' | 'steps';
 type Motion = { before: Attempt['pattern']; move: Turn };
 type MacRequest = { deviceName: string; canReadAdvertisements: boolean; resolve: (address: string | null) => void };
 type DeviceProfile = { id: string; name: string; mac: string };
@@ -46,17 +55,8 @@ function loadDeviceProfile(): DeviceProfile | null {
   } catch { return null; }
 }
 
-type RecordCfopSummary = { buckets: ReturnType<typeof cfopRatioBuckets>; tps: number | null; steps: number };
-const recordCfopCache = new WeakMap<Result, RecordCfopSummary>();
-function cachedRecordCfop(r: Result): RecordCfopSummary {
-  let cached = recordCfopCache.get(r);
-  if (!cached) {
-    const analysis = analyzeSolve(r, frames(questionStart(r.question), r.moves.map(m => m.move)));
-    cached = { buckets: cfopRatioBuckets(analysis), tps: analysis.timings.tps, steps: analysis.moves.length };
-    recordCfopCache.set(r, cached);
-  }
-  return cached;
-}
+type RecordCfopSummary = NonNullable<ReturnType<typeof historyMetrics>['cfop']>;
+const hasReplay = (record: HistoryEntry): record is Result => 'moves' in record;
 
 const historyWriteMessages: Record<HistoryWriteError, string> = {
   quota: '历史写入失败，浏览器存储空间已满。',
@@ -108,9 +108,10 @@ function MacDialog({ request, finish }: { request: MacRequest; finish: (address:
 
 const defaults: Omit<Question, 'scramble'> = { number: 1, mode: 'Full', target: 'auto', observation: 15 };
 const timeLabel = (ms: number | null) => ms === null ? '—' : (ms / 1000).toFixed(2) + ' 秒';
-function elapsedLabel(result: Result) {
+function elapsedLabel(result: HistoryEntry) {
   if (result.elapsedMs !== null) return timeLabel(result.elapsedMs);
-  const bound = elapsedLowerBound(result);
+  const { elapsedMs, lowerBoundMs: bound } = historyMetrics(result);
+  if (elapsedMs !== null) return estimatedSeconds(elapsedMs) + ' 秒';
   return bound === null ? '缺测' : lowerBoundSeconds(bound) + ' 秒';
 }
 const phaseLabel = {
@@ -134,34 +135,9 @@ const deviceLabels = {
 const returnLabels: Record<ReturnTab, string> = {
   train: '返回练习',
   history: '返回记录列表',
-  trends: '返回趋势图',
+  trends: '返回趋势分析',
+  review: '返回复盘',
 };
-
-function useRefs({ scramble, mode }: Question, enabled: boolean) {
-  const service = useRef<RouteSearch | null>(null);
-  const [run, retry] = useState(0);
-  const key = scramble.join(' ') + '#' + run;
-  const [data, setData] = useState<{ key: string; ref: CrossReferences | null; busy: boolean; error: string }>();
-  useEffect(() => {
-    if (!enabled || mode === 'Full') return;
-    const ctrl = new AbortController();
-    service.current ??= new RouteSearch();
-    setData({ key, ref: null, busy: true, error: '' });
-    const search = service.current.search(scramble, ctrl.signal, ref => {
-      if (!ctrl.signal.aborted) setData({ key, ref, busy: true, error: '' });
-    });
-    search.then(() => {
-      if (!ctrl.signal.aborted) setData(d => d && { ...d, busy: false });
-    }).catch(() => {
-      if (!ctrl.signal.aborted) setData(d => ({ key, ref: d?.ref ?? null, busy: false,
-        error: '求解器不可用，请重新搜索。' }));
-    });
-    return () => ctrl.abort();
-  }, [key, scramble, mode, enabled]);
-  useEffect(() => () => service.current?.close(), []);
-  return { ref: data?.key === key ? data.ref : null, busy: data?.key !== key || data.busy,
-    error: data?.key === key ? data.error : '', retry: () => retry(n => n + 1) };
-}
 
 function QuestionSolutions({ question, search, optimal }:
   { question: Question; search: ReturnType<typeof useRefs>; optimal: number | null }) {
@@ -194,6 +170,8 @@ function QuestionSolutions({ question, search, optimal }:
 export default function App() {
   const [tab, setTab] = useState<Tab>('train');
   const [returnTab, setReturnTab] = useState<ReturnTab>('history');
+  const [drillConfig, setDrillConfig] = useState<CaseDrillConfig | null>(null);
+  const [f2lDrillState, setF2lDrillState] = useState<{ record: Result; ctx: F2lOriginContext; mode: F2lDrillMode; from: ReturnTab } | null>(null);
   const [deviceOpen, setDeviceOpen] = useState(false);
   const [source, setSource] = useState<Input>('gan');
   const input = useRef<Input>('gan');
@@ -222,16 +200,26 @@ export default function App() {
   const [history, setHistory] = useState(loadHistory);
   const initialHistory = useRef(history);
   const historyEdited = useRef(false);
-  const unchangedFileSnapshot = useRef<Result[] | null>(null);
+  const unchangedFileSnapshot = useRef<HistoryEntry[] | null>(null);
   const [historyLoaded, setHistoryLoaded] = useState<false | 'file' | 'browser'>(false);
   const [fileBacked, setFileBacked] = useState(false);
   const [historyMode, setHistoryMode] = useState<'all' | Mode>('all');
   const [historySource, setHistorySource] = useState<'all' | Input>('all');
-  const [deletedUndo, setDeletedUndo] = useState<{ record: Result; index: number } | null>(null);
+  const [historySortKey, setHistorySortKey] = useState<HistorySortKey>('date');
+  const [historySortDir, setHistorySortDir] = useState<'desc' | 'asc'>('desc');
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyPageSize, setHistoryPageSize] = useState(25);
+  const [deletedUndo, setDeletedUndo] = useState<{ record: HistoryEntry; index: number } | null>(null);
   const [writeError, setWriteError] = useState<HistoryWriteError | null>(null);
   const writeMessage = writeError && historyWriteMessages[writeError];
   const [resultId, setResultId] = useState<string>();
   const [review, setReview] = useState<Result>();
+  const detailRequest = useRef<AbortController | undefined>(undefined);
+  const [historyNotice, setHistoryNotice] = useState('');
+  const [remoteBaseline, setRemoteBaseline] = useState<{
+    history: HistoryEntry[]; exclude: string;
+    model: ReturnType<typeof buildPersonalMoveModel>; benchmark: ReturnType<typeof buildPersonalStageBenchmark>;
+  }>();
   const settingsDialog = useRef<HTMLDialogElement>(null);
   const [showTargets, setShowTargets] = useState(false);
   const [camera, resetCamera] = useState(0);
@@ -242,14 +230,50 @@ export default function App() {
   const [macRequest, setMacRequest] = useState<MacRequest | null>(null);
   const [help, setHelp] = useState('');
   const [, changed] = useState(0);
-  const result = resultId ? history.find(r => r.id === resultId) : undefined;
+  const result = resultId ? history.find((r): r is Result => r.id === resultId && hasReplay(r)) : undefined;
   const q = attempt.question;
   const physicalFull = source === 'gan' && q.mode === 'Full';
   const quickAlignment = q.mode === 'Full' ? 'whiteTop' : undefined;
   const quickAlignmentLabel = quickAlignment ? '白顶绿前' : '白底绿前';
   const fullResult = q.mode === 'Full' ? result : undefined;
-  const fullReview = useFullStageReview(fullResult);
-  const search = useRefs(review?.question ?? q, !!review || (!physicalFull || !!q.facelets) && attempt.phase !== 'idle');
+  const activeReviewTarget = tab === 'lab'
+    ? (review?.question.mode === 'Full' && review.source === 'gan' ? review : undefined)
+    : tab === 'train'
+      ? (fullResult?.source === 'gan' ? fullResult : undefined)
+      : undefined;
+  const refQuestion = review?.question ?? q;
+  const needCrossRef = !!review || (!physicalFull || !!q.facelets) && attempt.phase !== 'idle';
+  const needCrossModel = needCrossRef && refQuestion.mode !== 'Full';
+  const exclude = activeReviewTarget?.id ?? '';
+  const baselineNeeded = !!activeReviewTarget || needCrossModel;
+  useEffect(() => {
+    if (!baselineNeeded || !fileBacked) return;
+    const controller = new AbortController();
+    void readHistoryBaseline(exclude, controller.signal).then(({ model, benchmark }) => {
+      if (!controller.signal.aborted) setRemoteBaseline({
+        history, exclude, model: { ...model, buckets: new Map(model.buckets) },
+        benchmark: hydrateStageBenchmark(benchmark),
+      });
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [baselineNeeded, exclude, fileBacked, history]);
+  const localBaseline = useMemo(() => {
+    if (!baselineNeeded || fileBacked) return;
+    const details = history.filter(hasReplay);
+    return { model: buildPersonalMoveModel(details, { excludeId: exclude }),
+      benchmark: activeReviewTarget ? buildPersonalStageBenchmark(details, { excludeId: exclude }) : undefined };
+  }, [activeReviewTarget, baselineNeeded, exclude, fileBacked, history]);
+  const baseline = fileBacked && remoteBaseline?.exclude === exclude && remoteBaseline.history === history
+    ? remoteBaseline : localBaseline;
+  const activeMoveModel = activeReviewTarget ? baseline?.model : undefined;
+  const activeStageBenchmark = activeReviewTarget ? baseline?.benchmark : undefined;
+  const crossMoveModel = needCrossModel ? baseline?.model : undefined;
+  const fullReview = useFullStageReview(
+    fullResult,
+    fullResult && fullResult === activeReviewTarget ? activeMoveModel : undefined,
+    fullResult && fullResult === activeReviewTarget ? activeStageBenchmark : undefined,
+  );
+  const search = useRefs(refQuestion, needCrossRef, crossMoveModel);
   const receiver = useRef<(signal: Signal) => void>(() => {});
   const [device] = useState(() => {
     const instance = new GanInput(signal => receiver.current(signal), () => changed(n => n + 1), initialProfile?.id);
@@ -266,7 +290,7 @@ export default function App() {
     current.current = a;
     showAttempt(a);
   }
-  function editHistory(update: (items: Result[]) => Result[]) {
+  function editHistory(update: (items: HistoryEntry[]) => HistoryEntry[]) {
     historyEdited.current = true;
     setHistory(update);
   }
@@ -493,6 +517,7 @@ export default function App() {
   receiver.current = event => {
     if (event.type === 'move' && drillMoveListener.current) {
       nextGesture.current = null;
+      if (!event.recovered && !device.pose.aligned) device.align(event.at);
       drillMoveListener.current(fromGanTurn(event.move), event.at, event.cubeAt, event.recovered);
       return;
     }
@@ -601,7 +626,7 @@ export default function App() {
             (retainedIds.has(record.id) && initialById.get(record.id) !== record)) : items;
           return mergeHistory(edits, retained);
         });
-        setReview(open => restored.find(record => record.id === open?.id) ?? open);
+        setReview(open => restored.find((record): record is Result => record.id === open?.id && hasReplay(record)) ?? open);
         setDeletedUndo(undo => {
           const stored = restored.find(record => record.id === undo?.record.id);
           return undo && stored ? { ...undo, record: mergeHistory([undo.record], [stored])[0] } : undo;
@@ -617,13 +642,15 @@ export default function App() {
     let stale = false;
     const reportFailure = historyEdited.current;
     const writeFile = history !== unchangedFileSnapshot.current;
+    // Hold the original row on disk during the undo window, even when only its summary is loaded.
+    const snapshot = deletedUndo ? mergeHistory(history, [deletedUndo.record]) : history;
     unchangedFileSnapshot.current = null;
     const isInitial = history === initialHistory.current;
     let timer = 0;
     const raf = window.requestAnimationFrame(() => {
       timer = window.setTimeout(() => {
         if (stale) return;
-        void persistHistory(history, isInitial, writeFile).then(saved => {
+        void persistHistory(snapshot, isInitial, writeFile).then(saved => {
           if (stale) return;
           if (saved.fileBacked !== undefined) setFileBacked(saved.fileBacked);
           if (reportFailure) setWriteError(saved.ok ? null : saved.reason);
@@ -635,20 +662,23 @@ export default function App() {
       window.cancelAnimationFrame(raf);
       window.clearTimeout(timer);
     };
-  }, [history, historyLoaded]);
+  }, [deletedUndo, history, historyLoaded]);
   useEffect(() => {
     if (!deletedUndo) return;
     const id = window.setTimeout(() => setDeletedUndo(null), 6000);
     return () => window.clearTimeout(id);
   }, [deletedUndo]);
   useEffect(() => {
-    const currentResult = review ? history.find(r => r.id === review.id) : result;
+    const currentResult = review ?? result;
     const ref = search.ref;
     if (!currentResult || !ref) return;
     const updated = referenceFor(ref, currentResult);
-    if (JSON.stringify(currentResult.reference) !== JSON.stringify(updated))
-      setHistory(items => items.map(item => item.id === currentResult.id ? { ...item, reference: updated } : item));
-  }, [history, result, review, search.ref]);
+    setHistory(items => {
+      const saved = items.find(item => item.id === currentResult.id);
+      if (!saved || JSON.stringify(saved.reference) === JSON.stringify(updated)) return items;
+      return items.map(item => item.id === saved.id ? { ...currentResult, reference: updated } : item);
+    });
+  }, [result, review, search.ref]);
 
   useEffect(() => {
     if (!deviceOpen) return;
@@ -658,6 +688,8 @@ export default function App() {
   }, [deviceOpen]);
 
   function chooseTab(next: Tab) {
+    detailRequest.current?.abort();
+    setHistoryNotice('');
     if (next !== 'lab') setReview(undefined);
     setTab(next);
   }
@@ -703,17 +735,44 @@ export default function App() {
     restart();
   }
   function nextQuestion() {
+    detailRequest.current?.abort();
+    setHistoryNotice('');
     setReview(undefined);
     const question = current.current.question;
     restart({ ...question, number: question.number + 1, suggestedScramble: undefined, scramble: question.mode === 'Full' && input.current === 'gan'
       ? [] : randomScramble() });
   }
-  function showLab(record: Result, from: ReturnTab = 'history') {
-    setReturnTab(from);
-    setReview(record);
-    setTab('lab');
+  async function withReplay(pointer: HistoryPointer, use: (record: Result) => void) {
+    detailRequest.current?.abort();
+    const cached = history.find((record): record is Result => record.id === pointer.id && hasReplay(record));
+    const local = 'moves' in pointer ? pointer as Result : cached;
+    if (local) { setHistoryNotice(''); use(local); return; }
+    const controller = new AbortController();
+    detailRequest.current = controller;
+    setHistoryNotice('正在读取这把的回放…');
+    try {
+      const record = await readHistoryDetail(pointer, controller.signal);
+      if (!controller.signal.aborted) { setHistoryNotice(''); use(record); }
+    } catch {
+      if (!controller.signal.aborted) setHistoryNotice('这把回放暂时读不到，请重试。');
+    }
   }
-  function deleteRecord(record: Result) {
+  function showLab(record: HistoryPointer, from: ReturnTab = 'history') {
+    void withReplay(record, replay => {
+      setReturnTab(from);
+      setReview(replay);
+      setTab('lab');
+    });
+  }
+  function openF2lOriginDrill(record: HistoryPointer, slot?: Slot, mode: F2lDrillMode = 'transition', from: ReturnTab = 'review') {
+    void withReplay(record, replay => {
+      const ctx = extractF2lOriginContext(replay, slot);
+      if (!ctx) return;
+      setF2lDrillState({ record: replay, ctx, mode, from });
+      setTab('f2l-drill');
+    });
+  }
+  function deleteRecord(record: HistoryEntry) {
     const index = history.findIndex(item => item.id === record.id);
     if (index < 0) return;
     editHistory(items => items.filter(item => item.id !== record.id));
@@ -755,22 +814,45 @@ export default function App() {
   const checkedSteps = checkpoint ? checkpoint.step + Number(checkpoint.otherDone !== undefined) : 0;
   const scramblePct = totalScrambleSteps > 0 ? Math.min(100, Math.round((checkedSteps / totalScrambleSteps) * 100)) : 0;
 
-  const devicePattern = useMemo(() => physicalFull && device.status === 'connected' && device.physical
-    ? fromFacelets(fromGanFacelets(toFacelets(device.physical))) : null, [physicalFull, device.status, device.physical]);
+  const livePhysicalPattern = useMemo(() => device.status === 'connected' && device.physical
+    ? fromFacelets(fromGanFacelets(toFacelets(device.physical))) : null, [device.status, device.physical]);
+  const devicePattern = physicalFull ? livePhysicalPattern : null;
   const awaitingPhysical = physicalFull && (!devicePattern || (attempt.phase === 'capturing' && !attempt.scrambleGuide));
   const aligned = source === 'gan' && device.pose.aligned;
   const orientation = useMemo(() => aligned ? { pose: device.pose.orientation, angledView } : undefined,
     [aligned, device.pose.orientation, angledView]);
+  const [drillSubscribed, setDrillSubscribed] = useState(false);
+  const canAlign = device.status === 'connected' && !!device.pose.latest && clock - device.pose.lastAt <= poseFreshMs;
+  const drillCalibration = useMemo(() => device.status === 'connected' ? {
+    canStart: canAlign,
+    start: () => device.armScrambleAlignment(false),
+    confirm: (displayed: Parameters<GanInput['align']>[1]) => device.align(performance.now(), displayed),
+  } : undefined, [device, device.status, canAlign]);
   const crossDrillDevice = useMemo<CrossDrillDevice>(() => ({
     connected: device.status === 'connected' || device.ready,
-    pose: aligned ? device.pose.orientation : undefined,
+    pose: device.pose.aligned ? device.pose.orientation : undefined,
+    poseAligned: device.pose.aligned,
+    poseLabel,
+    pattern: livePhysicalPattern ?? undefined,
+    canAlign,
+    calibration: drillCalibration,
+    alignWhiteBottom: (at = performance.now()) => device.align(at),
     connect: () => connect(),
     subscribe: handler => {
       drillMoveListener.current = handler;
-      if (handler) nextGesture.current = null;
+      setDrillSubscribed(!!handler);
+      if (handler) {
+        nextGesture.current = null;
+        device.armScrambleAlignment(false);
+      }
     },
-  }), [device.status, device.ready, aligned, device.pose.orientation]);
-  const canAlign = device.status === 'connected' && !!device.pose.latest && clock - device.pose.lastAt <= poseFreshMs;
+  }), [device, device.status, device.ready, device.pose.aligned, device.pose.orientation, poseLabel, livePhysicalPattern, canAlign, drillCalibration]);
+
+  // Auto-calibrate live GAN pose to white-bottom green-front whenever a drill screen is active.
+  useEffect(() => {
+    if (!drillSubscribed || device.status !== 'connected' || device.pose.aligned || !canAlign) return;
+    device.align(performance.now());
+  }, [drillSubscribed, device, device.status, device.pose.aligned, canAlign]);
   const allowed = source === 'sim' || device.ready;
   const timer = attempt.phase === 'done' ? (result ? elapsedLabel(result) : '—') :
     attempt.phase === 'ready' ? timeLabel(Math.max(0, q.observation * 1000 - (clock - attempt.readyAt))) :
@@ -810,7 +892,8 @@ export default function App() {
         pbMs = r.elapsedMs;
         pbId = r.id;
       }
-      const summary = cachedRecordCfop(r);
+      const summary = historyMetrics(r).cfop;
+      if (!summary) continue;
       if (summary.tps !== null) {
         tpsSum += summary.tps;
         tpsCount++;
@@ -827,6 +910,47 @@ export default function App() {
       cfopMap,
     };
   }, [history, tab]);
+
+  const sortedHistory = useMemo(() => {
+    if (tab !== 'history') return [];
+    const dir = historySortDir === 'asc' ? 1 : -1;
+    const valOf = (r: HistoryEntry): number | null => {
+      if (historySortKey === 'date') return r.date;
+      const metrics = historyMetrics(r);
+      if (historySortKey === 'elapsed') return metrics.elapsedMs;
+      const cfop = recordsSummary.cfopMap.get(r.id);
+      if (historySortKey === 'tps') {
+        if (cfop?.tps != null) return cfop.tps;
+        const ms = metrics.elapsedMs;
+        return ms != null && ms > 0 ? (metrics.rawSteps * 1000) / ms : null;
+      }
+      return cfop?.steps ?? metrics.htm;
+    };
+    return [...filteredHistory].sort((a, b) => {
+      const av = valOf(a), bv = valOf(b);
+      if (av === null && bv === null) return b.date - a.date;
+      if (av === null) return 1;
+      if (bv === null) return -1;
+      return (av - bv) * dir || (b.date - a.date);
+    });
+  }, [tab, filteredHistory, historySortKey, historySortDir, recordsSummary.cfopMap]);
+
+  const totalHistoryPages = Math.max(1, Math.ceil(sortedHistory.length / historyPageSize));
+  const safeHistoryPage = Math.min(historyPage, totalHistoryPages);
+  const pagedHistory = useMemo(
+    () => sortedHistory.slice((safeHistoryPage - 1) * historyPageSize, safeHistoryPage * historyPageSize),
+    [sortedHistory, safeHistoryPage, historyPageSize],
+  );
+
+  function toggleHistorySort(key: HistorySortKey) {
+    if (historySortKey === key) {
+      setHistorySortDir(d => d === 'desc' ? 'asc' : 'desc');
+    } else {
+      setHistorySortKey(key);
+      setHistorySortDir(key === 'elapsed' || key === 'steps' ? 'asc' : 'desc');
+    }
+    setHistoryPage(1);
+  }
 
   const fullReviewAverages = useMemo(() => fullReview ? solveAverages(history, fullReview.result) : undefined, [history, fullReview]);
   const labAverages = useMemo(() => review ? solveAverages(history, review) : undefined, [history, review]);
@@ -861,9 +985,13 @@ export default function App() {
       </button>
 
       <nav className="nav-rail" aria-label="主导航">
-        {([['train', '练习'], ['history', '记录'], ['trends', '趋势']] as const).map(([id, name]) =>
-          <button key={id} className={tab === id || (tab === 'lab' && id === 'history') ? 'nav-active' : ''}
-            aria-current={tab === id ? 'page' : undefined} onClick={() => chooseTab(id)}>{name}</button>)}
+        {([['train', '练习'], ['history', '记录'], ['trends', '趋势'], ['review', '复盘']] as const).map(([id, name]) => {
+          const isActive = tab === id
+            || (tab === 'lab' && id === returnTab)
+            || ((tab === 'drill' || tab === 'f2l-drill') && id === 'review');
+          return <button key={id} className={isActive ? 'nav-active' : ''}
+            aria-current={tab === id ? 'page' : undefined} onClick={() => chooseTab(id)}>{name}</button>;
+        })}
       </nav>
 
       <div className="header-right">
@@ -919,7 +1047,9 @@ export default function App() {
         {/* ==================== STATE 3: Instant Full Solve Review ==================== */}
         {fullReview ? <FullSolveWorkspace key={fullReview.result.id} review={fullReview}
           averages={fullReviewAverages} drillDevice={crossDrillDevice}
+          onStartF2lOriginDrill={(rec, slot, mode) => openF2lOriginDrill(rec, slot, mode, 'train')}
           actions={<>
+            <ReplayShare id={fullReview.result.id} />
             <button className="btn secondary sm" onClick={() => showLab(fullReview.result, 'train')}>
               <Icon name="expand" size={13} />全屏复盘
             </button>
@@ -927,7 +1057,7 @@ export default function App() {
               {physicalFull ? '重新打乱' : '下一题'} <Icon name="arrow" size={14} />
             </button>
           </>}
-          gestureHint={fileBacked ? <span className="pill"><Icon name="harddrive" size={12} />data/history.json</span> : undefined} />
+          gestureHint={fileBacked ? <span className="pill"><Icon name="harddrive" size={12} />SQLite 历史</span> : undefined} />
 
         /* ==================== STATE 3b: Instant Cross / XCross Review ==================== */
         : result ? <div className="review-workspace">
@@ -958,6 +1088,7 @@ export default function App() {
                 </div>
               </div>
               <div className="result-actions">
+                <ReplayShare id={result.id} />
                 <button className="btn secondary sm" onClick={() => showLab(result, 'train')}>
                   <Icon name="layers" size={14} />打开路线教室
                 </button>
@@ -1220,17 +1351,58 @@ export default function App() {
         {writeMessage && <p role="alert" className="error-text" style={{ marginTop: 12 }}>{writeMessage}</p>}
       </>}
 
+      {historyNotice && <p className="card muted" role="status">{historyNotice}</p>}
       {tab === 'lab' && review && <Lab key={review.id} question={review.question}
         results={search.ref} busy={search.busy} error={search.error} result={review}
-        averages={labAverages} retry={search.retry}
+        averages={labAverages}
+        moveModel={review === activeReviewTarget ? activeMoveModel : undefined}
+        stageBenchmark={review === activeReviewTarget ? activeStageBenchmark : undefined}
+        retry={search.retry}
         drillDevice={crossDrillDevice}
+        onStartF2lOriginDrill={(rec, slot, mode) => openF2lOriginDrill(rec, slot, mode, returnTab)}
         backLabel={returnLabels[returnTab]} onBack={() => chooseTab(returnTab)}
         onPractice={() => chooseTab('train')} />}
 
-      {tab === 'trends' && <Trends history={history} openReview={record => showLab(record, 'trends')} startPractice={() => {
-        if (q.mode !== 'Full') restart({ ...q, mode: 'Full', scramble: [] });
-        chooseTab('train');
-      }} />}
+      {tab === 'trends' && <InteractiveTrends
+        history={history}
+        openReview={record => showLab(record, 'trends')}
+        startPractice={() => {
+          if (q.mode !== 'Full') restart({ ...q, mode: 'Full', scramble: [] });
+          chooseTab('train');
+        }}
+        startF2lOriginDrill={(rec, slot, mode) => openF2lOriginDrill(rec, slot, mode, 'trends')}
+      />}
+
+      {tab === 'review' && <ReviewHub
+        history={history}
+        serverBacked={fileBacked}
+        openReview={record => showLab(record, 'review')}
+        startPractice={() => {
+          if (q.mode !== 'Full') restart({ ...q, mode: 'Full', scramble: [] });
+          chooseTab('train');
+        }}
+        startCaseDrill={cfg => {
+          setDrillConfig(cfg);
+          chooseTab('drill');
+        }}
+        startF2lOriginDrill={(rec, slot, mode) => openF2lOriginDrill(rec, slot, mode, 'review')}
+      />}
+
+      {tab === 'drill' && drillConfig && <CaseDrill
+        key={drillConfig.stage + ':' + drillConfig.queue.map(i => i.id).join(',')}
+        config={drillConfig}
+        drillDevice={crossDrillDevice}
+        onBack={() => chooseTab('review')} />}
+
+      {tab === 'f2l-drill' && f2lDrillState && <F2lOriginDrill
+        key={f2lDrillState.ctx.recordId + ':' + f2lDrillState.ctx.slot + ':' + f2lDrillState.mode}
+        initialContext={f2lDrillState.ctx}
+        initialMode={f2lDrillState.mode}
+        drillDevice={crossDrillDevice}
+        backLabel={returnLabels[f2lDrillState.from]}
+        onBack={() => chooseTab(f2lDrillState.from)}
+        onOpenFullReplay={() => showLab(f2lDrillState.record, f2lDrillState.from)}
+      />}
 
       {tab === 'history' && <section className="records-page" aria-label="练习记录">
         <header className="page-head">
@@ -1239,7 +1411,7 @@ export default function App() {
             {history.length > 0 && <span className="pill records-head-count">{filteredHistory.length} / {history.length} 条</span>}
             <span className={'pill records-storage-pill ' + (fileBacked ? 'emerald' : '')}>
               <Icon name="harddrive" size={13} />
-              {fileBacked ? 'data/history.json' : '浏览器存储'}
+              {fileBacked ? 'SQLite 历史' : '浏览器存储'}
             </span>
           </div>
         </header>
@@ -1255,71 +1427,100 @@ export default function App() {
           <div className="records-filters">
             <div className="seg sm" role="group" aria-label="按模式筛选">
               {([['all', '全部模式'], ['Full', '全还原'], ['XC', 'XCross'], ['Cross', 'Cross']] as const).map(([val, label]) =>
-                <button key={val} aria-pressed={historyMode === val} onClick={() => setHistoryMode(val)}>{label}</button>)}
+                <button key={val} aria-pressed={historyMode === val} onClick={() => { setHistoryMode(val); setHistoryPage(1); }}>{label}</button>)}
             </div>
             <div className="seg sm" role="group" aria-label="按来源筛选">
               {([['all', '全部来源'], ['gan', 'GAN 实体'], ['sim', '模拟']] as const).map(([val, label]) =>
-                <button key={val} aria-pressed={historySource === val} onClick={() => setHistorySource(val)}>{label}</button>)}
+                <button key={val} aria-pressed={historySource === val} onClick={() => { setHistorySource(val); setHistoryPage(1); }}>{label}</button>)}
+            </div>
+            <div className="seg sm" role="group" aria-label="排序字段">
+              {([['date', '日期'], ['elapsed', '时间'], ['tps', 'TPS'], ['steps', '步数']] as const).map(([k, label]) => {
+                const active = historySortKey === k;
+                return <button key={k} type="button" aria-pressed={active} onClick={() => toggleHistorySort(k)}>
+                  {label}{active ? (historySortDir === 'desc' ? ' ↓' : ' ↑') : ''}
+                </button>;
+              })}
             </div>
           </div>
-          <span className="pill records-toolbar-count">{filteredHistory.length} / {history.length} 条</span>
+          <div className="records-page-ctrl">
+            <select aria-label="每页条数" value={historyPageSize}
+              onChange={e => { setHistoryPageSize(Number(e.target.value)); setHistoryPage(1); }}>
+              <option value="25">25 条/页</option>
+              <option value="50">50 条/页</option>
+            </select>
+            <span className="pill records-toolbar-count">{sortedHistory.length} / {history.length} 条</span>
+          </div>
         </div>}
 
         {!history.length ? <div className="card empty-state">
           <Icon name="clock" size={28} />
           <b>暂无练习记录</b>
           <button className="btn primary" onClick={() => chooseTab('train')}>开始练习</button>
-        </div> : !filteredHistory.length ? <div className="card empty-state">
+        </div> : !sortedHistory.length ? <div className="card empty-state">
           <Icon name="clock" size={24} />
           <b>当前筛选条件下没有记录</b>
-          <button className="btn secondary" onClick={() => { setHistoryMode('all'); setHistorySource('all'); }}>清除筛选</button>
-        </div> : <div className="records-list">{filteredHistory.map(r => {
-          const cfop = recordsSummary.cfopMap.get(r.id);
-          const isPb = r.id === recordsSummary.pbId;
-          return <div className="record-row" key={r.id}>
-            <button className="record-item" onClick={() => showLab(r, 'history')}>
-              <div>
-                <div className="record-tags">
-                  <span className={'pill ' + (r.question.mode === 'Full' ? 'signal' : r.question.mode === 'XC' ? 'blue' : 'emerald')}>
-                    {modeNames[r.question.mode]}{r.question.mode === 'XC' ? ' · ' + r.achieved : ''}
-                  </span>
-                  <span className={'pill ' + (r.source === 'gan' ? 'emerald' : '')}>
-                    {r.source === 'gan' ? 'GAN' : '模拟'}
-                  </span>
-                  {isPb && <span className="pill signal">PB</span>}
+          <button className="btn secondary" onClick={() => { setHistoryMode('all'); setHistorySource('all'); setHistoryPage(1); }}>清除筛选</button>
+        </div> : <>
+          <div className="records-list">{pagedHistory.map(r => {
+            const cfop = recordsSummary.cfopMap.get(r.id);
+            const isPb = r.id === recordsSummary.pbId;
+            return <div className="record-row" key={r.id}>
+              <button className="record-item" onClick={() => showLab(r, 'history')}>
+                <div>
+                  <div className="record-tags">
+                    <span className={'pill ' + (r.question.mode === 'Full' ? 'signal' : r.question.mode === 'XC' ? 'blue' : 'emerald')}>
+                      {modeNames[r.question.mode]}{r.question.mode === 'XC' ? ' · ' + r.achieved : ''}
+                    </span>
+                    <span className={'pill ' + (r.source === 'gan' ? 'emerald' : '')}>
+                      {r.source === 'gan' ? 'GAN' : '模拟'}
+                    </span>
+                    {isPb && <span className="pill signal">PB</span>}
+                  </div>
+                  <span className="record-date">{new Date(r.date).toLocaleString('zh-CN')}</span>
                 </div>
-                <span className="record-date">{new Date(r.date).toLocaleString('zh-CN')}</span>
-              </div>
 
-              <div className="record-metric-col">
-                <span className="record-time">{elapsedLabel(r)}</span>
-                <span className="record-sub">
-                  {cfop ? `${cfop.steps} 步${cfop.tps !== null ? ` · ${cfop.tps.toFixed(2)} TPS` : ''}`
-                    : `${r.qtm} QTM · 观察 ${timeLabel(r.observationMs)}`}
-                </span>
-              </div>
+                <div className="record-metric-col">
+                  <span className="record-time">{elapsedLabel(r)}</span>
+                  <span className="record-sub">
+                    {cfop ? `${cfop.steps} 步${cfop.tps !== null ? ` · ${cfop.tps.toFixed(2)} TPS` : ''}`
+                      : `${r.qtm} QTM · 观察 ${timeLabel(r.observationMs)}`}
+                  </span>
+                </div>
 
-              <div className="record-cfop-col">
-                {cfop && cfop.buckets.length > 0 ? <>
-                  <div className="mini-cfop-bar" aria-hidden="true">
-                    {cfop.buckets.map(b => <span key={b.label} style={{ width: b.pct + '%', background: b.color }} />)}
-                  </div>
-                  <div className="mini-cfop-meta">
-                    {cfop.buckets.slice(0, 4).map(b => `${b.label} ${(b.ms / 1000).toFixed(1)}s`).join(' · ')}
-                  </div>
-                </> : <div className="mini-cfop-meta">
-                  {r.question.mode === 'Full' ? 'CFOP 分段复盘' : `最短参考 ${r.reference?.target ?? '—'} 步`}
-                </div>}
-              </div>
+                <div className="record-cfop-col">
+                  {cfop && cfop.buckets.length > 0 ? <>
+                    <div className="mini-cfop-bar" aria-hidden="true">
+                      {cfop.buckets.map(b => <span key={b.label} style={{ width: b.pct + '%', background: b.color }} />)}
+                    </div>
+                    <div className="mini-cfop-meta">
+                      {cfop.buckets.slice(0, 4).map(b => `${b.label} ${(b.ms / 1000).toFixed(1)}s`).join(' · ')}
+                    </div>
+                  </> : <div className="mini-cfop-meta">
+                    {r.question.mode === 'Full' ? 'CFOP 分段复盘' : `最短参考 ${r.reference?.target ?? '—'} 步`}
+                  </div>}
+                </div>
 
-              <Icon name="arrow" size={16} />
-            </button>
-            <button type="button" className="record-delete" aria-label="删除这条记录" title="删除记录"
-              onClick={() => deleteRecord(r)}>
-              <Icon name="trash" size={15} />
-            </button>
-          </div>;
-        })}</div>}
+                <Icon name="arrow" size={16} />
+              </button>
+              <button type="button" className="record-delete" aria-label="删除这条记录" title="删除记录"
+                onClick={() => deleteRecord(r)}>
+                <Icon name="trash" size={15} />
+              </button>
+            </div>;
+          })}</div>
+
+          {totalHistoryPages > 1 && <div className="records-pagination" aria-label="记录分页">
+            <span className="muted mono" style={{ fontSize: 12 }}>
+              第 {safeHistoryPage} / {totalHistoryPages} 页 · 显示第 {(safeHistoryPage - 1) * historyPageSize + 1}–{Math.min(sortedHistory.length, safeHistoryPage * historyPageSize)} 条（共 {sortedHistory.length} 条）
+            </span>
+            <div style={{ display: 'inline-flex', gap: 6 }}>
+              <button type="button" className="btn secondary sm" disabled={safeHistoryPage <= 1} onClick={() => setHistoryPage(1)}>首页</button>
+              <button type="button" className="btn secondary sm" disabled={safeHistoryPage <= 1} onClick={() => setHistoryPage(p => Math.max(1, p - 1))}>上一页</button>
+              <button type="button" className="btn secondary sm" disabled={safeHistoryPage >= totalHistoryPages} onClick={() => setHistoryPage(p => Math.min(totalHistoryPages, p + 1))}>下一页</button>
+              <button type="button" className="btn secondary sm" disabled={safeHistoryPage >= totalHistoryPages} onClick={() => setHistoryPage(totalHistoryPages)}>末页</button>
+            </div>
+          </div>}
+        </>}
       </section>}
     </main>
 
@@ -1344,9 +1545,10 @@ export default function App() {
           <button className="btn primary sm" onClick={() => connect()}
             disabled={device.status === 'connecting' || device.status === 'syncing' || (device.status === 'connected' && source === 'gan')}>
             <Icon name="bluetooth" size={14} />
-            {device.status === 'connected' ? '切换至 GAN 输入' : device.wasAttempted || device.hasLastDevice ? '重新连接' : '连接 GAN i4'}
+            {device.status === 'connected' ? '切换至 GAN 输入' : device.preferPickerNext ? '重新扫描连接'
+              : device.wasAttempted || device.hasLastDevice ? '重新连接' : '连接 GAN i4'}
           </button>
-          {device.hasLastDevice && (device.status === 'off' || device.status === 'fault') &&
+          {(device.hasLastDevice || device.autoWatchPaused) && (device.status === 'off' || device.status === 'fault') &&
             <button className="btn secondary sm" onClick={() => connect(false)}>选择其他设备</button>}
           <button className="btn secondary sm" disabled={!device.autoWatching && device.status !== 'connected' && device.status !== 'syncing'}
             onClick={disconnect}>断开</button>
@@ -1374,6 +1576,7 @@ export default function App() {
           <div>
             <span>空间姿态</span>
             <b>{poseLabel}</b>
+            {poseLabel === '姿态可用 · 待对齐' && <small>{device.poseAlignmentHint}</small>}
             <small>{device.pose.latest?.toArray().map(v => v.toFixed(3)).join(' / ') ?? (device.gyroSupported === false ? '驱动未识别陀螺仪' : '—')}</small>
           </div>
           <div>

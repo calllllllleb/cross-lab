@@ -40,6 +40,8 @@ pnpm dev
 - **朝向** 随已校准的 GAN 全还原记录保存。回放时可以查看当时的转体，并结合每步间隔和 F2L 停顿回顾操作。
 - **趋势** 按 GAN 实体或模拟来源筛选全还原成绩，查看用时、步数、各阶段用时和 Ao5 / Ao12。点曲线上的记录可进入单次复盘。
 
+启用公网分享后，点击复盘页的 **复制分享链接** 即可分享单把三维回放和分段。拿到链接的人都能查看这把复原。删除对应记录后链接失效。
+
 ## 构建与部署
 
 ```sh
@@ -47,7 +49,7 @@ pnpm build
 pnpm start
 ```
 
-构建产物位于 `dist/`。正式服务默认监听 `127.0.0.1:4173`。浏览器会保存训练记录，使用开发或正式服务时，记录也会写入 `data/history.json`。正式服务可通过 `HISTORY_FILE` 指定文件路径。
+前端和历史服务分别构建到 `dist/` 和 `dist-server/`。正式服务默认监听 `127.0.0.1:4173`。训练记录保存在 `data/history.json.sqlite`，浏览器会缓存记录。首次读取时会导入旧版 `data/history.json`，保留原文件。可用 `HISTORY_DB` 指定 SQLite 路径，`HISTORY_FILE` 指定旧版文件路径。
 
 - [使用 systemd 和 Tailscale 部署](deploy/minipc-tailscale.md)
 - [浏览器与设备验证记录](VERIFICATION.md)

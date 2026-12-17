@@ -37,6 +37,44 @@ export function measuredDeviceSpan(moves: readonly MoveEntry[]) {
 export const elapsedLowerBound = (result: Result) => result.elapsedMs === null && result.source === 'gan'
   ? measuredDeviceSpan(result.moves) : null;
 
+export function estimatedElapsed(result: Result) {
+  if (result.elapsedMs !== null || result.source !== 'gan') return null;
+  const { moves } = result;
+  const firstTimed = moves.findIndex(move => move.cubeAt != null);
+  const lastTimed = moves.findLastIndex(move => move.cubeAt != null);
+  if (firstTimed < 0 || lastTimed <= firstTimed) return null;
+  const leadMiss = firstTimed, tailMiss = moves.length - 1 - lastTimed;
+  const missingSteps = leadMiss + tailMiss;
+  if (missingSteps === 0 || missingSteps > 3) return null;
+
+  const baseMs = deviceDuration(moves[firstTimed].cubeAt!, moves[lastTimed].cubeAt!);
+  if (baseMs === null || baseMs <= 0) return null;
+  const gaps: number[] = [];
+  for (let i = firstTimed + 1; i <= lastTimed; i++) {
+    const previous = moves[i - 1], next = moves[i];
+    if (previous.recovered || next.recovered || previous.cubeAt == null || next.cubeAt == null) continue;
+    const ms = deviceDuration(previous.cubeAt, next.cubeAt);
+    if (ms !== null && ms > 0 && ms < 1500) gaps.push(ms);
+  }
+  gaps.sort((a, b) => a - b);
+  const middle = Math.floor(gaps.length / 2);
+  const median = gaps.length ? (gaps[middle] + gaps[Math.floor((gaps.length - 1) / 2)]) / 2 : 115;
+  const stepMs = Math.round(Math.max(80, Math.min(220, median * 1.15)));
+  let addedMs = missingSteps * stepMs;
+
+  // Receipt time can cap extrapolation when the first turn was live.
+  const first = moves[0], last = moves.at(-1)!;
+  const hostSpan = last.at - first.at;
+  if (!first.recovered && last.at > 0 && hostSpan >= baseMs) {
+    addedMs = Math.min(addedMs, Math.round(hostSpan - baseMs));
+  }
+  return { ms: baseMs + addedMs, baseMs, addedMs, missingSteps, leadMiss, tailMiss };
+}
+
+export const effectiveElapsedMs = (result: Result): number | null =>
+  result.elapsedMs ?? estimatedElapsed(result)?.ms ?? null;
+export const estimatedSeconds = (ms: number) => '≈' + (ms / 1000).toFixed(2);
+
 // Round down so the display remains a lower bound at hundredth-second precision.
 export const lowerBoundSeconds = (ms: number) => '≥' + (Math.floor(ms / 10) / 100).toFixed(2);
 

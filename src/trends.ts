@@ -1,23 +1,24 @@
 // XuShuxi — historical full solves, using the same timing and phase rules as replay.
 import { frames, netHtm } from './cube.ts';
 import { analyzeSolve, type SolveSegment } from './solveAnalysis.ts';
-import { questionStart, type Input, type Result } from './training.ts';
+import type { HistoryEntry } from './historySummary.ts';
+import { effectiveElapsedMs, questionStart, type Input, type Result } from './training.ts';
 
 export const trendMetrics = {
   elapsed: '还原用时', moves: '步数 (HTM)', inspection: '首步前观察',
   Cross: 'Cross 用时', F2L: 'F2L 用时', OLL: 'OLL 用时', PLL: 'PLL 用时', AUF: 'AUF 用时',
 } as const;
 export type TrendMetric = keyof typeof trendMetrics;
-export type TrendPoint = { record: Result; number: number; value: number | null; ao5: number | null; ao12: number | null };
-export type DailyTrendPoint = {
-  day: string; label: string; count: number; records: Result[]; bestRecord: Result;
+export type TrendPoint<T extends HistoryEntry = Result> = { record: T; number: number; value: number | null; ao5: number | null; ao12: number | null };
+export type DailyTrendPoint<T extends HistoryEntry = Result> = {
+  day: string; label: string; count: number; records: T[]; bestRecord: T;
   avg: number | null; best: number | null; ao5: number | null; ao12: number | null;
   latestAo5: number | null; latestAo12: number | null;
 };
 export const sessionGapMs = 30 * 60 * 1000;
-export type SessionTrendPoint = {
+export type SessionTrendPoint<T extends HistoryEntry = Result> = {
   id: string; number: number; label: string; startAt: number; endAt: number;
-  count: number; records: Result[]; bestRecord: Result;
+  count: number; records: T[]; bestRecord: T;
   avg: number | null; best: number | null; ao5: number | null; ao12: number | null;
   latestAo5: number | null; latestAo12: number | null;
 };
@@ -26,14 +27,21 @@ export type SolveAverages = { ao5: number | null; ao12: number | null };
 // Retain only the timing segments needed by the stage metrics.
 const phaseSegments = new WeakMap<Result, SolveSegment[]>();
 
-export function fullSolves(history: Result[], source: Input) {
+export function fullSolves<T extends HistoryEntry>(history: readonly T[], source: Input) {
   return history.filter(r => r.question.mode === 'Full' && r.achieved === 'Full' && r.source === source)
     .sort((a, b) => a.date - b.date);
 }
 
-function measure(record: Result, metric: TrendMetric): number | null {
+function measure(record: HistoryEntry, metric: TrendMetric): number | null {
+  if ('metrics' in record) {
+    const { metrics } = record;
+    if (metric === 'moves') return metrics.htm;
+    const ms = metric === 'elapsed' ? metrics.elapsedMs : metric === 'inspection' ? record.observationMs
+      : metrics.trend?.[({ Cross: 'crossMs', F2L: 'f2lMs', OLL: 'ollMs', PLL: 'pllMs', AUF: 'aufMs' } as const)[metric]];
+    return ms != null && Number.isFinite(ms) && ms >= 0 ? ms / 1000 : null;
+  }
   if (metric === 'elapsed' || metric === 'inspection') {
-    const time = metric === 'elapsed' ? record.elapsedMs : record.observationMs;
+    const time = metric === 'elapsed' ? effectiveElapsedMs(record) : record.observationMs;
     return time !== null && Number.isFinite(time) && time >= 0 ? time / 1000 : null;
   }
   if (metric === 'moves') return netHtm(record.moves.map(m => m.move));
@@ -48,7 +56,7 @@ function measure(record: Result, metric: TrendMetric): number | null {
     ? relevant.reduce((sum, stage) => sum + stage.total!, 0) / 1000 : null;
 }
 
-function recentValidValues(records: Result[], metric: TrendMetric, index: number, size: number) {
+function recentValidValues(records: HistoryEntry[], metric: TrendMetric, index: number, size: number) {
   const values: number[] = [];
   for (let i = index; i >= 0 && values.length < size; i--) {
     const value = measure(records[i], metric);
@@ -63,14 +71,14 @@ function trimmedAverage(values: number[], size: number) {
   return (window.reduce((sum, value) => sum + value, 0) - Math.min(...window) - Math.max(...window)) / (size - 2);
 }
 
-export function trendPoints(records: Result[], metric: TrendMetric, limit: number) {
+export function trendPoints<T extends HistoryEntry>(records: T[], metric: TrendMetric, limit: number) {
   const first = Math.max(0, records.length - Math.floor(limit));
   const visible = records.slice(first);
   if (!visible.length) return [];
   const firstValue = measure(visible[0], metric);
   // The first visible solve supplies the 12th value only if it has a measurement.
   const values = recentValidValues(records, metric, first - 1, firstValue === null ? 12 : 11);
-  return visible.map((record, i): TrendPoint => {
+  return visible.map((record, i): TrendPoint<T> => {
     const value = i === 0 ? firstValue : measure(record, metric);
     if (value !== null) values.push(value);
     return { record, number: first + i + 1, value,
@@ -86,12 +94,12 @@ function localDay(timestamp: number) {
   return `${year}-${month}-${day}`;
 }
 
-export function dailyTrendPoints(records: Result[], metric: TrendMetric, dayLimit: number): DailyTrendPoint[] {
+export function dailyTrendPoints<T extends HistoryEntry>(records: T[], metric: TrendMetric, dayLimit: number): DailyTrendPoint<T>[] {
   const limit = Math.floor(dayLimit);
   if (!(limit > 0)) return [];
   const localDays = records.map(record => localDay(record.date));
   const days = [...new Set(localDays)].sort().slice(-limit);
-  const groups = new Map<string, TrendPoint[]>(days.map(day => [day, []]));
+  const groups = new Map<string, TrendPoint<T>[]>(days.map(day => [day, []]));
   const first = localDays.findIndex(day => groups.has(day));
   if (first < 0) return [];
 
@@ -103,7 +111,7 @@ export function dailyTrendPoints(records: Result[], metric: TrendMetric, dayLimi
   return [...groups].map(([day, points]) => ({ day, label: day.slice(5), ...summarizeTrendGroup(points) }));
 }
 
-function summarizeTrendGroup(points: TrendPoint[]) {
+function summarizeTrendGroup<T extends HistoryEntry>(points: TrendPoint<T>[]) {
   const latest = points.at(-1)!;
   let bestRecord = latest.record;
   let sum = 0, valid = 0;
@@ -123,9 +131,9 @@ function summarizeTrendGroup(points: TrendPoint[]) {
     avg: valid ? sum / valid : null, best, ao5, ao12, latestAo5: latest.ao5, latestAo12: latest.ao12 };
 }
 
-export function sessionTrendPoints(
-  records: Result[], metric: TrendMetric, sessionLimit: number, gapMs = sessionGapMs,
-): SessionTrendPoint[] {
+export function sessionTrendPoints<T extends HistoryEntry>(
+  records: T[], metric: TrendMetric, sessionLimit: number, gapMs = sessionGapMs,
+): SessionTrendPoint<T>[] {
   const limit = Math.floor(sessionLimit);
   if (!(limit > 0) || !records.length) return [];
 
@@ -144,7 +152,7 @@ export function sessionTrendPoints(
   });
 }
 
-export function solveAverages(history: Result[], target: Result): SolveAverages {
+export function solveAverages(history: HistoryEntry[], target: HistoryEntry): SolveAverages {
   if (target.question.mode !== 'Full' || target.achieved !== 'Full') return { ao5: null, ao12: null };
   const records = fullSolves(history, target.source);
   let index = records.findIndex(record => record.id === target.id);

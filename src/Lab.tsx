@@ -4,8 +4,11 @@ import type { KPattern } from 'cubing/kpuzzle';
 import { Quaternion } from 'three';
 import { CubeView, highlightColors, stickerCss, type CubeOrientation, type CubeTransition } from './CubeView.tsx';
 import { Icon } from './Icons.tsx';
+import { ReplayShare } from './ReplayShare.tsx';
 import { SolveDiagnostics, SolveSegments, SolveWaveform, formatTps } from './SolveRhythm.tsx';
 import { analyzeSolve, type SlicePair } from './solveAnalysis.ts';
+import type { PersonalMoveModel } from './moveModel.ts';
+import type { PersonalStageBenchmark } from './stageBenchmark.ts';
 import { stabilizePose } from './solvePose.ts';
 import {
   apply, colorNames, crossCount, frames, hasCross, hasPair, invert, locate, netHtm, piecesFor, qtm, slotNames, slots,
@@ -13,39 +16,24 @@ import {
 } from './cube.ts';
 import { toLocalMove, type CrossStepPlan } from './crossErgonomics.ts';
 import { conditions, RouteSearch, type CrossReferences, type SearchGroup, type StageReference } from './solver.ts';
-import { deviceDuration, elapsedLowerBound, lowerBoundSeconds, questionStart, type Question, type Result } from './training.ts';
+import {
+  deviceDuration, elapsedLowerBound, estimatedSeconds, lowerBoundSeconds, questionStart, type Question, type Result,
+} from './training.ts';
 import type { SolveAverages } from './trends.ts';
 
 export type DrillMoveHandler = (move: Turn, at: number, cubeAt?: number | null, recovered?: boolean) => void;
 export type CrossDrillDevice = {
   connected: boolean;
   pose?: Quaternion;
+  poseAligned: boolean;
+  poseLabel: string;
+  pattern?: KPattern;
+  canAlign: boolean;
+  calibration?: { canStart: boolean; start?: () => void; confirm: (displayed: Quaternion) => boolean };
+  alignWhiteBottom: (at?: number) => boolean;
   connect: () => void;
   subscribe: (handler: DrillMoveHandler | null) => void;
 };
-
-export const cfopPhaseColors: Record<string, string> = {
-  Cross: '#2563eb',
-  F2L: '#15803d',
-  OLL: '#d97706',
-  PLL: '#7c3aed',
-  AUF: '#64748b',
-};
-
-export function cfopRatioBuckets(analysis: ReturnType<typeof analyzeSolve>) {
-  const groups = new Map<string, number>();
-  for (const seg of analysis.segments) {
-    const key = seg.label.startsWith('F2L') ? 'F2L' : seg.label;
-    const ms = seg.total ?? seg.totalLowerBound ?? 0;
-    if (ms > 0) groups.set(key, (groups.get(key) ?? 0) + ms);
-  }
-  const sum = [...groups.values()].reduce((a, b) => a + b, 0);
-  if (!sum) return [];
-  return [...groups.entries()].map(([label, ms]) => ({
-    label, ms, pct: Math.max(2, Math.round((ms / sum) * 100)),
-    color: cfopPhaseColors[label] ?? '#94a3b8',
-  }));
-}
 
 function StickerMapping({ piece, state }: { piece: Piece; state: ReturnType<typeof locate> }) {
   return <span className="mapping" title={state.stickers.map(({ color, face }) =>
@@ -385,15 +373,15 @@ export function Timeline({ title, moves, start, pieces, active, onToggle, times,
   </article>;
 }
 
-export function useFullStageReview(result?: Result) {
+export function useFullStageReview(result?: Result, moveModel?: PersonalMoveModel, stageBenchmark?: PersonalStageBenchmark) {
   const [choice, choose] = useState<{ id: string; label?: string }>();
   const data = useMemo(() => {
     if (!result) return undefined;
     const rawMoves = result.moves.map(m => m.move);
     const start = questionStart(result.question);
-    const analysis = analyzeSolve(result, frames(start, rawMoves));
-    return { result, start, moves: analysis.moves, times: analysis.times, states: analysis.states, analysis };
-  }, [result]);
+    const analysis = analyzeSolve(result, frames(start, rawMoves), moveModel ? { moveModel } : undefined, stageBenchmark);
+    return { result, start, moves: analysis.moves, times: analysis.times, states: analysis.states, analysis, moveModel };
+  }, [result, moveModel, stageBenchmark]);
   return data && { ...data, selected: choice?.id === data.result.id ? choice.label : undefined,
     select: (label?: string) => choose({ id: data.result.id, label }) };
 }
@@ -409,14 +397,14 @@ export function FullStageExample({ review }: { review: FullStageReview }) {
     if (!stage || result) return;
     const controller = new AbortController();
     service.searchStage(stage.label, states[stage.from], moves.slice(stage.from), moves.slice(stage.from, stage.to),
-      controller.signal).then(answer => {
+      controller.signal, review.moveModel).then(answer => {
       if (!controller.signal.aborted) setResults(previous => ({ ...previous, [stage.label]: answer }));
     }).catch(() => {
       if (!controller.signal.aborted) setResults(previous => ({ ...previous,
         [stage.label]: { moves: null, shortest: false, state: 'error' } }));
     });
     return () => controller.abort();
-  }, [moves, states, stage, result, service]);
+  }, [moves, states, stage, result, service, review.moveModel]);
   useEffect(() => () => service.close(), [service]);
   const stageFrom = stage?.from ?? 0;
   const recordedStagePose = useMemo(() => {
@@ -449,6 +437,10 @@ export function FullStageExample({ review }: { review: FullStageReview }) {
           {!result?.shortest && shortestLength !== undefined ? ` · 最短 ${shortestLength}` : ''}</span>
         {delta != null && <span className={'pill ' + (delta <= 0 ? 'emerald' : 'signal')}>
           {delta === 0 ? (result?.shortest ? '持平最优' : '持平参考') : (delta > 0 ? '+' : '') + delta + ' 步'}
+        </span>}
+        {grip?.personalCalibrated && grip.predictedMs != null && <span className="pill"
+          title="基于你的个人动作耗时模型（熟练动作基准）预测的十字执行耗时；首次上手陌生路线可能略慢于预测值">
+          预计 ≈{(grip.predictedMs / 1000).toFixed(2)}s
         </span>}
         {!!route?.length && result && !confirmedShortest && <button type="button" className="text-btn accent" onClick={() => {
           setResults(previous => ({ ...previous, [stage.label]: undefined }));
@@ -623,15 +615,21 @@ function CrossDrill({ review, drillDevice }: { review: FullStageReview; drillDev
     <div className="stage-viewport">
       <CubeView label="十字练习三维魔方" pattern={drill.pattern} highlights={crossPieces}
         motion={drill.motion} pose={pose} angledView smoothPose={!livePose}
-        allowOrbit={!livePose} cameraReset={cameraReset} />
+        frontCentered={connected}
+        allowOrbit={!connected} calibration={connected ? drillDevice?.calibration : undefined}
+        cameraReset={cameraReset} />
       <span className={'drill-timer-badge phase-' + drill.phase} aria-live="off">
         {(shownMs / 1000).toFixed(2)} s
       </span>
       <span className="drill-dots-badge" aria-label={`白棱归位 ${solvedEdges} / 4`}>
         {[0, 1, 2, 3].map(i => <i key={i} className={i < solvedEdges ? 'on' : ''} />)}
       </span>
-      {!livePose && <button className="icon-btn sm view-home" title="返回原始姿态" aria-label="十字练习返回原始姿态"
-        onClick={() => resetCamera(n => n + 1)}><Icon name="grip" size={14} /></button>}
+      {connected
+        ? <button type="button" className="icon-btn sm view-home" title="白底绿前对齐姿态" aria-label="白底绿前对齐姿态"
+            disabled={!drillDevice?.canAlign}
+            onClick={() => drillDevice?.alignWhiteBottom()}><Icon name="compass" size={14} /></button>
+        : <button type="button" className="icon-btn sm view-home" title="返回原始姿态" aria-label="十字练习返回原始姿态"
+            onClick={() => resetCamera(n => n + 1)}><Icon name="grip" size={14} /></button>}
     </div>
 
     <div className="playback-bar drill-bar">
@@ -669,8 +667,9 @@ function CrossDrill({ review, drillDevice }: { review: FullStageReview; drillDev
   </article>;
 }
 
-export function FullSolveWorkspace({ review, drillDevice, averages, actions, gestureHint }:
-  { review: FullStageReview; drillDevice?: CrossDrillDevice; averages?: SolveAverages; actions?: React.ReactNode; gestureHint?: React.ReactNode }) {
+export function FullSolveWorkspace({ review, drillDevice, averages, actions, gestureHint, onStartF2lOriginDrill }:
+  { review: FullStageReview; drillDevice?: CrossDrillDevice; averages?: SolveAverages; actions?: React.ReactNode;
+    gestureHint?: React.ReactNode; onStartF2lOriginDrill?: (record: Result, slot: Slot, mode: 'technique' | 'transition') => void }) {
   const [stageTab, setStageTab] = useState<'replay' | 'ref' | 'drill'>('replay');
   const [mobilePanel, setMobilePanel] = useState<'segments' | 'waveform' | 'diag'>('segments');
   const [replayStep, setReplayStep] = useState(0);
@@ -696,12 +695,19 @@ export function FullSolveWorkspace({ review, drillDevice, averages, actions, ges
     return activeTarget === 'Cross' ? piecesFor() : piecesFor(activeTarget).slice(-2);
   }, [activeTarget]);
   const highlightedPieces = highlightFocus ? focusPieces : [];
+  const elapsedEst = analysis.timings.estimatedElapsed;
   const elapsedDisplay = result.elapsedMs !== null
     ? (result.elapsedMs / 1000).toFixed(2) + ' s'
+    : elapsedEst ? estimatedSeconds(elapsedEst.ms) + ' s'
     : elapsedLowerBound(result) !== null ? lowerBoundSeconds(elapsedLowerBound(result)!) + ' s' : '缺测';
-  const heroTps = formatTps(analysis.timings.tps, analysis.timings.tpsUpperBound);
+  const elapsedTitle = elapsedEst
+    ? `有 ${elapsedEst.missingSteps} 步蓝牙补包缺硬件时间戳：在实测下限 ${(elapsedEst.baseMs / 1000).toFixed(2)} s 基础上按本把步速填补 +${(elapsedEst.addedMs / 1000).toFixed(2)} s`
+    : undefined;
+  const heroTps = formatTps(analysis.timings.tps, analysis.timings.tpsUpperBound, analysis.timings.estimatedTps);
   const formatAvg = (value: number | null | undefined) => value == null ? '—' : value.toFixed(2) + ' s';
   const canShowRecordedPose = !!result.poseSamples?.length;
+  const stageBaseline = analysis.stageBaseline?.enabled ? analysis.stageBaseline : null;
+  const baselineDelta = stageBaseline ? stageBaseline.deltaMs : null;
 
   return <div className="review-workspace">
     <section className="card result-banner">
@@ -709,7 +715,14 @@ export function FullSolveWorkspace({ review, drillDevice, averages, actions, ges
         <div className="result-hero-left">
           <div className="result-hero-head">
             <div className="eyebrow">{result.source === 'gan' ? 'GAN 实体 · CFOP 全还原' : '模拟输入 · CFOP 全还原'}</div>
-            <div className="result-big-time" data-testid="timer">{elapsedDisplay}</div>
+            <div className="result-time-row">
+              <div className="result-big-time" data-testid="timer" title={elapsedTitle}>{elapsedDisplay}</div>
+              {stageBaseline && baselineDelta !== null && <span
+                className={'pill baseline-pill ' + (baselineDelta <= 0 ? 'emerald' : 'signal')}
+                title={`对比近 ${stageBaseline.solveCount} 把同阶段/同局面均耗（与步数无关）：实测 ${(stageBaseline.actualMs / 1000).toFixed(2)}s vs 个人期望 ${(stageBaseline.expectedMs / 1000).toFixed(2)}s`}>
+                较均速 {baselineDelta > 0 ? '+' : ''}{(baselineDelta / 1000).toFixed(2)}s
+              </span>}
+            </div>
             <span className="result-mobile-date">{new Date(result.date).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
           </div>
           <div className="result-kpis">
@@ -750,6 +763,7 @@ export function FullSolveWorkspace({ review, drillDevice, averages, actions, ges
         </div>
         <div className="review-pane-segments">
           <SolveSegments segments={analysis.segments} timings={analysis.timings}
+            stageBaseline={analysis.stageBaseline}
             selected={review.selected} onSelect={item => {
               review.select(item.label);
               const s = slots.find(slot => item.label === 'F2L · ' + slot);
@@ -779,6 +793,11 @@ export function FullSolveWorkspace({ review, drillDevice, averages, actions, ges
                 onClick={() => setHighlightFocus(v => !v)}>
                 {highlightFocus ? '高亮目标块' : '显示全色'}
               </button>}
+              {effectiveStageTab === 'replay' && selectedSlot && onStartF2lOriginDrill && <button type="button"
+                className="btn primary sm"
+                onClick={() => onStartF2lOriginDrill(result, selectedSlot, 'technique')}>
+                原局练 {selectedSlot} ▶
+              </button>}
               {effectiveStageTab === 'replay' && review.selected && <button type="button" className="text-btn accent"
                 onClick={() => setStageTab('ref')}>查看 {review.selected} 最短解 →</button>}
             </div>
@@ -795,6 +814,12 @@ export function FullSolveWorkspace({ review, drillDevice, averages, actions, ges
         <SolveDiagnostics analysis={analysis} at={replayStep} selectedSegment={review.selected}
           poseRecorded={canShowRecordedPose}
           replayCross={from => { review.select('Cross'); jumpTo(from, 'Cross'); setStageTab('replay'); }}
+          selectSegment={seg => {
+            review.select(seg.label);
+            const s = slots.find(slot => seg.label === 'F2L · ' + slot);
+            jumpTo(seg.from, s ?? (seg.label === 'Cross' ? 'Cross' : undefined));
+            setStageTab('replay');
+          }}
           jump={(step, slot) => { review.select(); jumpTo(step, slot); setStageTab('replay'); }} />
       </div>
     </div>
@@ -817,8 +842,10 @@ export function referenceFor(ref: CrossReferences | null, result: Result): Resul
 
 type LabProps = {
   question: Question; results: CrossReferences | null; busy: boolean; error: string;
-  result?: Result; averages?: SolveAverages; retry: () => void; drillDevice?: CrossDrillDevice;
-  backLabel?: string; onBack?: () => void; onPractice?: () => void;
+  result?: Result; averages?: SolveAverages; moveModel?: PersonalMoveModel; stageBenchmark?: PersonalStageBenchmark;
+  retry: () => void; drillDevice?: CrossDrillDevice;
+  backLabel?: string; onBack?: () => void; onPractice?: () => void; showActualFirst?: boolean; shareUrl?: string;
+  onStartF2lOriginDrill?: (record: Result, slot: Slot, mode: 'technique' | 'transition') => void;
 };
 
 export function Lab(props: LabProps) {
@@ -826,33 +853,36 @@ export function Lab(props: LabProps) {
   return <CrossReview {...props} />;
 }
 
-function LabNavBar({ backLabel, onBack, onPractice }: { backLabel?: string; onBack?: () => void; onPractice?: () => void }) {
-  if (!onBack && !onPractice) return null;
+function LabNavBar({ backLabel, onBack, onPractice, replayId, shareUrl }: {
+  backLabel?: string; onBack?: () => void; onPractice?: () => void; replayId?: string; shareUrl?: string;
+}) {
+  if (!onBack && !onPractice && !replayId) return null;
   return <div className="lab-nav-bar">
     {onBack ? <button type="button" className="btn secondary sm" onClick={onBack}>
       <Icon name="back" size={14} />{backLabel ?? '返回'}
     </button> : <span />}
+    {replayId && <ReplayShare id={replayId} sharedUrl={shareUrl} />}
     {onPractice && <button type="button" className="text-btn" onClick={onPractice}>
       回到练习 <Icon name="arrow" size={13} />
     </button>}
   </div>;
 }
 
-function FullReview({ result, averages, drillDevice, backLabel, onBack, onPractice }: LabProps) {
-  const review = useFullStageReview(result);
+function FullReview({ result, averages, moveModel, stageBenchmark, drillDevice, backLabel, onBack, onPractice, onStartF2lOriginDrill, shareUrl }: LabProps) {
+  const review = useFullStageReview(result, moveModel, stageBenchmark);
   return <div className="lab-page">
-    <LabNavBar backLabel={backLabel} onBack={onBack} onPractice={onPractice} />
-    {review && <FullSolveWorkspace review={review} averages={averages} drillDevice={drillDevice} />}
+    <LabNavBar backLabel={backLabel} onBack={onBack} onPractice={onPractice} replayId={result?.id} shareUrl={shareUrl} />
+    {review && <FullSolveWorkspace review={review} averages={averages} drillDevice={drillDevice} onStartF2lOriginDrill={onStartF2lOriginDrill} />}
   </div>;
 }
 
-function CrossReview({ question, results, busy, error, result, retry, backLabel, onBack, onPractice }: Omit<LabProps, 'results'> &
+function CrossReview({ question, results, busy, error, result, retry, backLabel, onBack, onPractice, showActualFirst = false, shareUrl }: Omit<LabProps, 'results'> &
   { results: CrossReferences | null }) {
   const [slotOverride, setSlot] = useState<Slot | null>(null);
   const [leftIndex, setLeft] = useState(0);
   const [rightIndex, setRight] = useState(0);
   const [hidden, setHidden] = useState<string[]>([]);
-  const [actual, setActual] = useState(false);
+  const [actual, setActual] = useState(showActualFirst);
   const replay = useMemo(() => ({
     moves: result?.moves.map(m => m.move) ?? [],
     times: result?.moves.map(m => m.at) ?? [],
@@ -872,7 +902,7 @@ function CrossReview({ question, results, busy, error, result, retry, backLabel,
   const hasCompare = actual && result && result.question.mode === 'Cross';
 
   return <div className="lab-page">
-    <LabNavBar backLabel={backLabel} onBack={onBack} onPractice={onPractice} />
+    <LabNavBar backLabel={backLabel} onBack={onBack} onPractice={onPractice} replayId={result?.id} shareUrl={shareUrl} />
     <section className="card result-banner">
       <div className="eyebrow">同一局面 · 六块追踪</div>
       <h1 style={{ marginTop: 4 }}>{result ? '训练复盘' : '路线教室'}</h1>
@@ -926,7 +956,10 @@ function RouteSelect({ label, group, value, onChange }: { label: string; group?:
     disabled={!group?.routes.length}>
     {!group?.routes.length && <option value={0}>{shortestLabel(group)}</option>}
     {group?.routes.map((route, i) => <option key={route.key} value={i}>
-      {i + 1} · {route.moves.length} 步{route.moves.length === group.shortest ? ' · 最短' : ''}
+      {i + 1} · {route.moves.length} 步
+      {route.ergonomic?.personalCalibrated && route.ergonomic.predictedMs != null
+        ? ` · 预计 ${(route.ergonomic.predictedMs / 1000).toFixed(2)}s` : ''}
+      {route.moves.length === group.shortest ? ' · 最短' : ''}
     </option>)}
   </select><span>{group?.routes.length ?? 0} 条独立轨迹</span></label>;
 }

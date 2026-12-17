@@ -3,6 +3,7 @@ import { Matrix4, Quaternion, Vector3 } from 'three';
 import { axis, colorNames, faces, hasPair, locate, piecesFor, slots, vectors, type Face, type Slot, type Turn } from './cube.ts';
 import type { KPattern } from 'cubing/kpuzzle';
 import { deviceDuration, type MoveEntry, type Result } from './training.ts';
+import { fitClockAlignment, type ClockAlignmentSummary } from './clockAlignment.ts';
 
 export type PoseSample = [at: number, basis: number, x: number, y: number, z: number, w: number];
 const unit = 10000;
@@ -187,12 +188,25 @@ const rawFrames = (result: Result): Frame[] => (result.poseSamples ?? []).map(([
   ({ at, basis, q: new Quaternion(x, y, z, w).normalize() }));
 const rawSteps = (result: Result): PoseStep[] => result.moves.map(({ move }, i) => ({ move, startIndex: i, endIndex: i }));
 
-export function sliceMoveIndices(result: Result, merged: readonly PoseStep[]) {
+export function prepareSolvePose(result: Result) {
+  const fit = result.source === 'gan' ? fitClockAlignment(result.moves) : null;
+  const clockAlignment: ClockAlignmentSummary | null = fit && {
+    slope: fit.slope, intercept: fit.intercept, anchorCount: fit.anchorCount, rmseMs: fit.rmseMs,
+  };
+  const aligned = fit && fit.rmseMs <= 80;
+  // Use the same timeline for grip switches, slice confirmation and move seeks.
+  // The original receipt times and device durations still back the review metrics.
+  const timing = aligned && result.poseSamples?.length
+    ? { ...result, moves: result.moves.map(move => ({ ...move, at: fit.alignedMoveAt(move) })) } : result;
+  return { timing, raw: rawFrames(result), clockAlignment };
+}
+
+export function sliceMoveIndices(result: Result, merged: readonly PoseStep[], prepared?: ReturnType<typeof prepareSolvePose>) {
   const indices = new Set<number>();
   if (result.source !== 'gan' || !result.poseSamples?.length || merged.length === result.moves.length) return indices;
-  const samples = rawFrames(result);
+  const { timing, raw: samples } = prepared ?? prepareSolvePose(result);
   const hidden = new Set(merged.flatMap(({ startIndex, endIndex }) => startIndex === endIndex ? [] : [startIndex, endIndex]));
-  for (const { members } of findSliceBursts(samples, result, rawSteps(result))) {
+  for (const { members } of findSliceBursts(samples, timing, rawSteps(timing))) {
     for (const pair of members) {
       if (hidden.has(pair.fromStep - 1) || hidden.has(pair.toStep - 1)) {
         indices.add(pair.fromStep - 1);
@@ -202,7 +216,7 @@ export function sliceMoveIndices(result: Result, merged: readonly PoseStep[]) {
   }
   // Keep any half-turn pair already confirmed in the merged representation.
   if (indices.size) {
-    for (const { members } of findSliceBursts(samples, result, merged)) {
+    for (const { members } of findSliceBursts(samples, timing, merged)) {
       for (const pair of members) {
         for (let i = merged[pair.fromStep - 1].startIndex; i <= merged[pair.toStep - 1].endIndex; i++) indices.delete(i);
       }
@@ -441,23 +455,35 @@ function sliceLevelWindows(samples: Frame[], bursts: SliceBurst[], connected: (a
   return windows;
 }
 
-export function poseDuringSolve(result: Result, lastLayerFrom?: number, reviewSteps?: readonly PoseStep[]) {
-  const raw = rawFrames(result);
+export function poseDuringSolve(result: Result, lastLayerFrom?: number, reviewSteps?: readonly PoseStep[],
+    prepared = prepareSolvePose(result)) {
+  const { timing, raw, clockAlignment } = prepared;
   const steps = reviewSteps ?? rawSteps(result);
-  const bursts = findSliceBursts(raw, result, steps);
+  const bursts = findSliceBursts(raw, timing, steps);
   const { samples, slicePairs, cores, bridged } = separateCore(raw, bursts);
   const connected = (before: Frame, after: Frame) => before.basis === after.basis &&
     (after.at - before.at <= sampleGapMs || (after.at - before.at <= sliceGapMs && bridged.has(before.at)));
   const levelWindows = sliceLevelWindows(samples, bursts, connected);
-  function nearest(at: number) {
-    let best: Frame | undefined;
-    for (const sample of samples) {
-      if (sample.at > at + nearMs) break;
-      if (Math.abs(sample.at - at) <= nearMs && (!best || Math.abs(sample.at - at) < Math.abs(best.at - at))) best = sample;
+  function frameBefore(at: number) {
+    let low = 0, high = samples.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (samples[middle].at <= at) low = middle + 1;
+      else high = middle;
     }
-    return best;
+    return low - 1;
   }
-  const frameBefore = (at: number) => samples.findLastIndex(sample => sample.at <= at);
+  function nearest(at: number) {
+    if (Number.isNaN(at)) return undefined;
+    let index = frameBefore(at);
+    const before = samples[index], after = samples[index + 1];
+    if (after && (!before || after.at - at < at - before.at))
+      return after.at - at <= nearMs ? after : undefined;
+    if (!before || at - before.at > nearMs) return undefined;
+    // Match the earliest frame on ties, including calibration at the same time.
+    while (samples[index - 1]?.at === before.at) index--;
+    return samples[index];
+  }
   function sampleAt(at: number, out: Quaternion) {
     const index = frameBefore(at);
     const before = samples[index];
@@ -470,7 +496,7 @@ export function poseDuringSolve(result: Result, lastLayerFrom?: number, reviewSt
     return true;
   }
   const moves = steps.map(({ endIndex }) => {
-    const move = result.moves[endIndex];
+    const move = timing.moves[endIndex];
     if (move.recovered) return undefined;
     const near = nearest(move.at);
     if (near) return near;
@@ -479,7 +505,7 @@ export function poseDuringSolve(result: Result, lastLayerFrom?: number, reviewSt
     return before && bridged.has(before.at) && sampleAt(move.at, q) ? { at: move.at, basis: before.basis, q } : undefined;
   });
   const origin = result.observationMs === null ? undefined : nearest(-result.observationMs);
-  const rotationDetails = gripSwitches(samples, result.moves, connected, lastLayerFrom);
+  const rotationDetails = gripSwitches(samples, timing.moves, connected, lastLayerFrom);
   const rotations = rotationDetails.map(({ step, degrees }) => ({ step, degrees }));
   const coreAt = (step: number) => cores[Math.min(Math.max(0, step), cores.length - 1)];
   function replayHand(q: Quaternion, at: number, snapYaw = false) {
@@ -502,7 +528,7 @@ export function poseDuringSolve(result: Result, lastLayerFrom?: number, reviewSt
   function seekPoseAt(step: number) {
     if (step < 0 || step > steps.length) return undefined;
     const entry = steps[step - 1];
-    const at = entry ? result.moves[entry.endIndex].at : result.moves[0]?.at ?? 0;
+    const at = entry ? timing.moves[entry.endIndex].at : timing.moves[0]?.at ?? 0;
     const q = new Quaternion();
     // Use the first nearby frame if no preceding sample covers this seek.
     if (!sampleAt(at, q)) {
@@ -525,7 +551,9 @@ export function poseDuringSolve(result: Result, lastLayerFrom?: number, reviewSt
     }
     return undefined;
   }
-  return { moves, origin, rotations, rotationDetails, sampleAt, whiteBottomAt, slicePairs, replayPoseAt, seekPoseAt };
+  const moveAt = (rawIndex: number) => timing.moves[rawIndex].at;
+  return { moves, origin, rotations, rotationDetails, sampleAt, whiteBottomAt, slicePairs, replayPoseAt, seekPoseAt,
+    moveAt, clockAlignment };
 }
 
 export function gripLabel(q: Quaternion) {

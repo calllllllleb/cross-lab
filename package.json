@@ -5,12 +5,13 @@
   "author": "XuShuxi",
   "license": "GPL-3.0-or-later",
   "type": "module",
-  "engines": { "node": ">=22.12.0" },
+  "engines": { "node": ">=22.13.0" },
   "scripts": {
     "dev": "vite --host localhost",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && vite build --config vite.history.config.ts",
     "preview": "vite preview --host localhost",
     "start": "node server.mjs",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --experimental-test-isolation=none tests/history.test.ts",
     "test:browser": "playwright test"
   },
   "dependencies": {

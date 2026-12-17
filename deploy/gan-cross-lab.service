@@ -8,7 +8,7 @@ Type=simple
 User=gan-cross-lab
 Group=gan-cross-lab
 WorkingDirectory=/opt/gan-cross-lab
-# systemd resolves Node.js 22.12+ in its system-wide executable search path.
+# systemd resolves Node.js 22.13+ in its system-wide executable search path.
 ExecStart=node /opt/gan-cross-lab/server.mjs
 Environment=HOST=127.0.0.1
 Environment=PORT=4173
